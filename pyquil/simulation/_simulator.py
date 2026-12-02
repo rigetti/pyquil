@@ -1833,8 +1833,414 @@ def _default_batch_size(layout: _KrausStackLayout, dtype: Any, num_trajectories:
     return int(min(fits, needed))
 
 
+# ══════════════════════════════════════════════════════════
+# Leakage-frame trajectory simulation
+# ══════════════════════════════════════════════════════════
+
+#: Default largest off-sector coherence a leakage-frame simulator accepts in any operation.
+DEFAULT_FRAME_TOLERANCE = 1e-6
+
+
+class FrameCoherenceError(ValueError):
+    """An operation leaves coherence between leakage sectors that the leakage frame cannot hold."""
+
+
+class LeakageFrameTrajectorySimulator(ProgramSimulator):
+    """Trajectory simulator for qutrit programs whose leakage is incoherent: the leakage frame.
+
+    A trajectory of a register of qutrits carries each qutrit's *leakage sector* -- computational
+    (levels 0 and 1) or leaked (level 2) -- as a classical bit, and its state on **qubits**: a leaked
+    qutrit's qubit is held in ``|0>``.  That is ``2**n`` amplitudes for ``n`` qutrits rather than
+    ``3**n``, which makes a qutrit simulation cost about what a qubit one does.
+
+    It is exact for any program whose operations keep the sectors apart: that move population
+    between computational and leaked states only incoherently, never leaving a superposition of
+    the two.  Incoherent leakage and seepage, relaxation, dephasing, a gate on the computational
+    levels, and any action that depends on whether another qutrit of the same operation is leaked
+    (a leaked partner that dephases a qubit, or makes it leak) all do.  A coherent 1–2 rotation does
+    not, and thermal excitation does so slightly.  Each merged operation is decomposed per input
+    sector with :func:`quax.leakage_frame_kraus`, which drops the off-sector coherence; its size,
+    :func:`quax.leakage_frame_coherence`, is checked against ``frame_tolerance`` for every
+    operation, and the largest is :attr:`coherence`.
+
+    Measurement outcomes are an instrument's outcome indices, as from :class:`TrajectorySimulator`.
+
+    Leak-conditioned action reaches only the qutrits of one merged operation, as in any noise model:
+    a channel is defined on the qutrits its instruction names.
+    """
+
+    def __init__(
+        self,
+        program: Program,
+        qubits: Sequence[int] | None = None,
+        *,
+        noise_model: NoiseModelLike | None = None,
+        max_subsystem_size: int = 2,
+        evolution_dtype: Any | None = None,
+        devices: Sequence[Any] | None = None,
+        frame_tolerance: float = DEFAULT_FRAME_TOLERANCE,
+    ) -> None:
+        """Prepare a leakage-frame trajectory simulator.
+
+        :param program: Any Quil program, including measurements and resets, on qutrits.
+        :param qubits: Register order; see :meth:`ProgramSimulator.__init__`.
+        :param noise_model: Optional noise model. Instructions with no channel are ideal.
+        :param max_subsystem_size: Compressor merge budget; see :class:`TrajectorySimulator`.
+        :param evolution_dtype: Complex dtype the sampling kernel evolves in; see
+            :class:`TrajectorySimulator`.
+        :param devices: Devices :meth:`sample` runs data-parallel across. Defaults to
+            ``jax.devices()``.
+        :param frame_tolerance: Largest off-sector coherence accepted in any merged operation.
+        :raises ValueError: If the register is not all qutrits, or ``evolution_dtype`` is not
+            complex.
+        :raises FrameCoherenceError: If a parameter-free program has an operation whose coherence
+            exceeds ``frame_tolerance``. A parametric program is checked when it is run.
+        """
+        super().__init__(program, qubits, noise_model=noise_model, max_subsystem_size=max_subsystem_size)
+        if any(d != 3 for d in self.dims):
+            raise ValueError(
+                f"The leakage frame needs a register of qutrits, but its dimensions are {self.dims}; "
+                "use TrajectorySimulator."
+            )
+        self.evolution_dtype = _complex_dtype(evolution_dtype)
+        self.frame_tolerance = float(frame_tolerance)
+        self._devices = tuple(devices) if devices is not None else tuple(jax.devices())
+        self._layout = _FrameLayout.from_plan(self.plan, self._resolution.ops, self.dims)
+        self._kernel = _build_frame_kernel(self._layout)
+        self._batched_kernels: dict[int, Callable[[Any, Array], Array]] = {}
+        self._cached_stack: tuple[Array, Array, Array] | None = None
+        #: The largest off-sector coherence of any operation, from the last stack built.
+        self.coherence: float = float("nan")
+        if not self.parameters:
+            self._cached_stack = self._op_stack(None)
+
+    @property
+    def qubit_dims(self) -> tuple[int, ...]:
+        """Dimensions of the state a trajectory carries: one qubit per qutrit."""
+        return (2,) * len(self.dims)
+
+    def compute(  # type: ignore[override]
+        self, params: Array | None = None, key: Array | None = None
+    ) -> tuple[qx.StateVector, Array, Array]:
+        """Run trajectories from the all-zero register.
+
+        :param params: Flat parameter vector from :meth:`linearize`; omit for a parameter-free
+            program.
+        :param key: JAX PRNG key (required): a scalar key runs one trajectory, a batch of keys one
+            trajectory each.
+        :return: ``(state, leaked, outcomes)``: the final state on qubits (a leaked qutrit's qubit
+            in ``|0>``), each qutrit's final sector (1 = leaked), ``(*ensemble, n_qutrits)``, and
+            the measurement outcomes, ``(*ensemble, n_measurements)``.
+        :raises ValueError: If ``key`` is omitted.
+        """
+        if key is None:
+            raise ValueError("LeakageFrameTrajectorySimulator.compute requires a JAX PRNG key.")
+        ensemble_size = () if key.ndim == 0 else (key.shape[0],)
+        psi = _zero_state_vector(self.qubit_dims, ensemble_size, self.evolution_dtype)
+        return self._kernel(self._stack(params), psi, key)
+
+    def sample(
+        self,
+        params: Array | None = None,
+        num_trajectories: int = 1000,
+        key: Array | None = None,
+        *,
+        batch_size: int | None = None,
+    ) -> Array:
+        """Run trajectories in batches, returning only measurement outcomes.
+
+        The same contract as :meth:`TrajectorySimulator.sample`: outcomes depend only on ``key``
+        and ``num_trajectories``, never on ``batch_size`` or the devices.
+
+        :param params: Flat parameter vector from :meth:`linearize`; omit for a parameter-free
+            program.
+        :param num_trajectories: Total number of trajectories to simulate.
+        :param key: JAX PRNG key; omit for fresh entropy.
+        :param batch_size: Trajectories per device per batch; ``None`` derives one.
+        :return: Measurement outcomes, ``(num_trajectories, n_measurements)``.
+        """
+        stack = self._stack(params)
+        if key is None:
+            key = jax.random.key(secrets.randbits(63))
+        if batch_size is None:
+            batch_size = _default_frame_batch_size(
+                self._layout, self.evolution_dtype, num_trajectories, len(self._devices)
+            )
+        if batch_size not in self._batched_kernels:
+            self._batched_kernels[batch_size] = _batched_trajectory_kernel(
+                cast(_TrajectoryRun, partial(_without_sectors, self._kernel)),
+                self.qubit_dims,
+                batch_size,
+                dtype=self.evolution_dtype,
+                devices=self._devices,
+            )
+        batches = _run_batched_kernel(
+            self._batched_kernels[batch_size], cast(Array, stack), num_trajectories, batch_size, key, len(self._devices)
+        )
+        if not batches:
+            return jnp.empty((0, len(self._layout.measure_positions)), dtype=jnp.int32)
+        return batches[0] if len(batches) == 1 else jnp.concatenate(batches, axis=0)
+
+    @final
+    def _stack(self, params: Array | None) -> tuple[Array, Array, Array]:
+        """Return the frame stack for *params*, cached for a parameter-free program."""
+        if self._cached_stack is not None and params is None:
+            return self._cached_stack
+        return self._op_stack(params)
+
+    @final
+    def _op_stack(self, params: Array | None) -> tuple[Array, Array, Array]:
+        """Build the frame stack for *params*, checking every operation's off-sector coherence.
+
+        :raises FrameCoherenceError: If an operation's coherence exceeds :attr:`frame_tolerance`.
+        """
+        operations = self.operations(params)
+        coherences = [
+            float(qx.leakage_frame_coherence(_promote_to_register(op, tuple(subsystem), self.dims)))
+            for op, subsystem in operations
+        ]
+        worst = int(np.argmax(coherences)) if coherences else 0
+        self.coherence = coherences[worst] if coherences else 0.0
+        if self.coherence > self.frame_tolerance:
+            raise FrameCoherenceError(
+                f"Operation {worst} on qutrits {tuple(operations[worst][1])} leaves an off-sector coherence of "
+                f"{self.coherence:.3g}, above frame_tolerance {self.frame_tolerance:.3g}: its leakage is not "
+                "incoherent enough for the leakage frame. Use TrajectorySimulator, or raise frame_tolerance "
+                "if that coherence is negligible for the study."
+            )
+        kraus, out_sector, outcome = self._layout.stack(operations)
+        return kraus.astype(self.evolution_dtype), out_sector, outcome
+
+
+@dataclass(frozen=True)
+class _FrameLayout:
+    """The structural shape of a leakage-frame operation sequence.
+
+    Every operation is a row of a homogeneous stack: for each input sector of its qutrits, its
+    zero-padded Kraus operators on the qubits, ``(n_ops, 2**k_max, max_k, 2**k_max, 2**k_max)``,
+    with each operator's output sector and outcome, ``(n_ops, 2**k_max, max_k)``.
+
+    :param dims: Per-qutrit register dimensions.
+    :param subsystems: The subsystem each operation acts on, in application order.
+    :param bases: The distinct subsystems, in first-seen order (one switch branch each).
+    :param branch_index: For each operation, its index into ``bases``.
+    :param base_max_k: Kraus operators each base needs.
+    :param measure_positions: Indices of the measurement operations, in outcome-column order.
+    :param k_max: The most qutrits any operation acts on.
+    """
+
+    dims: tuple[int, ...]
+    subsystems: tuple[tuple[int, ...], ...]
+    bases: tuple[tuple[int, ...], ...]
+    branch_index: tuple[int, ...]
+    base_max_k: tuple[int, ...]
+    measure_positions: tuple[int, ...]
+    k_max: int
+
+    @property
+    def n_ops(self) -> int:
+        return len(self.subsystems)
+
+    @property
+    def max_k(self) -> int:
+        return max(self.base_max_k, default=1)
+
+    @classmethod
+    def from_plan(cls, plan: MergePlan, ops: Sequence[ExpandedOp], dims: tuple[int, ...]) -> _FrameLayout:
+        """Read the layout off the merge plan: a group's Kraus count is fixed by its size and type.
+
+        :func:`quax.leakage_frame_kraus` gives ``n_outcomes * 2**k * 4**k`` operators per input
+        sector, ``n_outcomes`` being 1 for anything but a measurement.
+        """
+        base_of = {base: i for i, base in enumerate(plan.bases)}
+        base_max_k = [1] * len(plan.bases)
+        measure_positions: list[int] = []
+        for position, (nodes, subsystem) in enumerate(plan.groups):
+            members = [ops[node] for node in nodes]
+            is_measure = len(members) == 1 and isinstance(members[0], qx.QuantumInstrument)
+            n_outcomes = cast(qx.QuantumInstrument, members[0]).num_outcomes if is_measure else 1
+            k = len(subsystem)
+            index = base_of[subsystem]
+            base_max_k[index] = max(base_max_k[index], n_outcomes * 2**k * 4**k)
+            if is_measure:
+                measure_positions.append(position)
+        measure_positions.sort(key=lambda position: plan.groups[position][0][0])
+        return cls(
+            dims=tuple(dims),
+            subsystems=tuple(subsystem for _, subsystem in plan.groups),
+            bases=plan.bases,
+            branch_index=plan.op_index,
+            base_max_k=tuple(base_max_k),
+            measure_positions=tuple(measure_positions),
+            k_max=max((len(base) for base in plan.bases), default=1),
+        )
+
+    def stack(self, operations: _Operations) -> tuple[Array, Array, Array]:
+        """Build the frame stack for one operation sequence.
+
+        :return: ``(kraus, out_sector, outcome)``, padded to the layout.
+        :raises ValueError: If *operations* does not fit this layout.
+        """
+        if len(operations) != self.n_ops:
+            raise ValueError(f"Layout covers {self.n_ops} operation(s) but {len(operations)} were given.")
+        sectors, dim, max_k = 2**self.k_max, 2**self.k_max, self.max_k
+        kraus_rows: list[Array] = []
+        out_rows = np.zeros((self.n_ops, sectors, max_k), dtype=np.int32)
+        outcome_rows = np.zeros((self.n_ops, sectors, max_k), dtype=np.int32)
+        for i, (op, subsystem) in enumerate(operations):
+            if tuple(subsystem) != self.subsystems[i]:
+                raise ValueError(f"Operation {i} acts on {tuple(subsystem)}; the layout expects {self.subsystems[i]}.")
+            frame = qx.leakage_frame_kraus(_promote_to_register(op, self.subsystems[i], self.dims))
+            n_sectors, count, d, _ = frame.kraus.shape
+            if count > self.base_max_k[self.branch_index[i]]:
+                raise ValueError(f"Operation {i} has {count} frame Kraus operators; the layout allows fewer.")
+            kraus_rows.append(
+                jnp.pad(frame.kraus, ((0, sectors - n_sectors), (0, max_k - count), (0, dim - d), (0, dim - d)))
+            )
+            out_rows[i, :n_sectors, :count] = frame.out_sector
+            outcome_rows[i, :n_sectors, :count] = frame.outcome
+        return jnp.stack(kraus_rows), jnp.asarray(out_rows), jnp.asarray(outcome_rows)
+
+
+def _frame_branch(
+    base: tuple[int, ...],
+    base_max_k: int,
+    rows: tuple[Array, Array, Array],
+    psi: qx.StateVector,
+    leaked: Array,
+    key: Array,
+) -> tuple[qx.StateVector, Array, Array]:
+    """Apply one frame stack row on *base*: pick each trajectory's sector, sample, update the sector.
+
+    The first two arguments are layout facts bound by :func:`_build_frame_kernel`.
+
+    :return: ``(psi, leaked, outcome)`` after the operation.
+    """
+    kraus_row, out_row, outcome_row = rows
+    k = len(base)
+    db = 2**k
+    dims = (2,) * k
+    bits = leaked[..., list(base)]
+    sector = jnp.sum(bits << np.arange(k - 1, -1, -1, dtype=np.int32), axis=-1)
+    # Born probabilities of every sector's operators against each trajectory's reduced density
+    # matrix, then each trajectory's own sector row: the Kraus sets are shared, so nothing of size
+    # (ensemble x max_k x d x d) is ever gathered -- only the one operator each trajectory samples.
+    mats = kraus_row[: 2**k, :base_max_k, :db, :db]
+    kdk = jnp.einsum("skja,skjb->skab", mats.conj(), mats)
+    rho = qx.state_vector_reduced_density_matrix(psi, base).matrix
+    probs_all = jnp.real(jnp.einsum("skab,...ba->...sk", kdk, rho))
+    probs = jnp.take_along_axis(probs_all, sector[..., None, None], axis=-2)[..., 0, :]
+    logits = jnp.log(jnp.clip(probs, min=1e-30))
+    if key.ndim == 0:
+        index = jax.random.categorical(key, logits, axis=-1)
+    else:
+        index = jax.vmap(lambda kk, lg: jax.random.categorical(kk, lg, axis=-1))(key, logits)
+    index = index.astype(jnp.int32)
+    selected = mats[sector, index]
+    psi = qx.targeted_apply_unitary(qx.Unitary.from_matrix(selected, (dims, dims)), psi, base)
+    p_selected = jnp.take_along_axis(probs, index[..., None], axis=-1)[..., 0]
+    norm = jnp.sqrt(jnp.clip(p_selected, min=1e-30)).astype(psi.data.dtype)
+    psi = qx.StateVector(data=psi.data / norm.reshape(norm.shape + (1,) * psi.num_qubits), num_qubits=psi.num_qubits)
+    out = jnp.take_along_axis(out_row[sector], index[..., None], axis=-1)[..., 0]
+    outcome = jnp.take_along_axis(outcome_row[sector], index[..., None], axis=-1)[..., 0]
+    for j, qutrit in enumerate(base):
+        leaked = leaked.at[..., qutrit].set((out >> (k - 1 - j)) & 1)
+    return psi, leaked, outcome
+
+
+def _frame_scan_body(
+    branches: Sequence[Callable[..., tuple[qx.StateVector, Array, Array]]],
+    keys: Array,
+    carry: tuple[qx.StateVector, Array],
+    xs: tuple[Array, Array, Array, Array, Array],
+) -> tuple[tuple[qx.StateVector, Array], Array]:
+    """One ``lax.scan`` step of the frame kernel: dispatch the row to its base's branch."""
+    kraus_row, out_row, outcome_row, branch_index, i = xs
+    psi, leaked = carry
+    psi, leaked, outcome = jax.lax.switch(
+        branch_index, branches, (kraus_row, out_row, outcome_row), psi, leaked, _fold_keys(keys, i)
+    )
+    return (psi, leaked), outcome
+
+
+def _run_frame_trajectory(
+    layout: _FrameLayout,
+    branches: Sequence[Callable[..., tuple[qx.StateVector, Array, Array]]],
+    stack: tuple[Array, Array, Array],
+    psi: qx.StateVector,
+    key: Array,
+) -> tuple[qx.StateVector, Array, Array]:
+    """Run the frame kernel body: ``(state, leaked, outcomes)`` from a start state with nothing leaked."""
+    ensemble_size = psi.ensemble_size
+    if ensemble_size and key.ndim == 0:
+        key = jax.random.split(key, ensemble_size[0])
+    leaked = jnp.zeros((*ensemble_size, len(layout.dims)), dtype=jnp.int32)
+    kraus, out_sector, outcome = stack
+    xs = (
+        kraus,
+        out_sector,
+        outcome,
+        np.asarray(layout.branch_index, dtype=np.int32),
+        np.arange(layout.n_ops, dtype=np.int32),
+    )
+    (psi, leaked), labels = jax.lax.scan(partial(_frame_scan_body, branches, key), (psi, leaked), xs)
+    if layout.measure_positions:
+        outcomes = jnp.stack([labels[p] for p in layout.measure_positions], axis=-1)
+    else:
+        outcomes = jnp.empty((*ensemble_size, 0), dtype=jnp.int32)
+    return psi, leaked, outcomes
+
+
+def _build_frame_kernel(layout: _FrameLayout) -> Callable[..., tuple[qx.StateVector, Array, Array]]:
+    """Build the jitted leakage-frame kernel ``run(stack, psi, key) -> (state, leaked, outcomes)``.
+
+    The same structure as :func:`_build_trajectory_kernel`: a scan over the stack with a
+    :func:`jax.lax.switch` per base subsystem, closing over the layout alone, and refusing
+    differentiation.
+    """
+    if layout.n_ops == 0:
+
+        def run_empty(stack: Any, psi: qx.StateVector, key: Array) -> tuple[qx.StateVector, Array, Array]:
+            ensemble = psi.ensemble_size
+            return psi, jnp.zeros((*ensemble, len(layout.dims)), jnp.int32), jnp.empty((*ensemble, 0), jnp.int32)
+
+        return run_empty
+    branches = tuple(partial(_frame_branch, base, k) for base, k in zip(layout.bases, layout.base_max_k, strict=True))
+    run = jax.custom_jvp(partial(_run_frame_trajectory, layout, branches))
+    run.defjvp(_reject_differentiation)
+    return cast(Callable[..., tuple[qx.StateVector, Array, Array]], jax.jit(run))
+
+
+def _without_sectors(
+    kernel: Callable[..., tuple[qx.StateVector, Array, Array]], stack: Any, psi: qx.StateVector, key: Array
+) -> tuple[qx.StateVector, Array]:
+    """Run a frame kernel, returning the ``(state, outcomes)`` that :func:`_batched_trajectory_kernel` reads."""
+    psi, _, outcomes = kernel(stack, psi, key)
+    return psi, outcomes
+
+
+def _default_frame_batch_size(layout: _FrameLayout, dtype: Any, num_trajectories: int, n_devices: int) -> int:
+    """Pick a per-device batch width for a frame :meth:`~LeakageFrameTrajectorySimulator.sample`.
+
+    The state is on qubits, and a step materialises one candidate state rather than ``max_k``
+    (it samples from the reduced density matrix), plus every sector's Born probabilities, so a
+    trajectory's working set is a few state vectors; the same budget as
+    :func:`_default_batch_size` applies.
+    """
+    state = 2 ** len(layout.dims) * jnp.dtype(dtype).itemsize
+    # Plus each trajectory's Born probabilities over every sector's operators.
+    probabilities = 2**layout.k_max * layout.max_k * 8
+    per_trajectory = (state + probabilities) * _BATCH_WORKING_SET_FACTOR
+    fits = max(1, _BATCH_MEMORY_BUDGET // per_trajectory)
+    needed = max(1, -(-num_trajectories // n_devices))
+    return int(min(fits, needed))
+
+
 __all__ = [
+    "DEFAULT_FRAME_TOLERANCE",
     "DensityMatrixSimulator",
+    "FrameCoherenceError",
+    "LeakageFrameTrajectorySimulator",
     "ProgramSimulator",
     "PureStateVectorSimulator",
     "Resolution",

@@ -11,6 +11,14 @@ A pull request that changes something a user would notice adds a bullet under
 
 ## Unreleased
 
+### Added
+
+- `LeakageFrameTrajectorySimulator` (experimental, `pyquil.simulation._simulator`): trajectories of
+  a qutrit program that carry each qutrit's leakage as a classical bit and the state on qubits,
+  `2**n` amplitudes rather than `3**n`. Exact for incoherent leakage, seepage and leak-conditioned
+  action; an operation leaving more coherence between computational and leaked states than
+  `frame_tolerance` raises `FrameCoherenceError`. Needs quax's `leakage_frame_kraus`.
+
 ## 4.23.0 (2026-10-30)
 
 ### Changed
