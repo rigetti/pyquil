@@ -11,6 +11,12 @@ A pull request that changes something a user would notice adds a bullet under
 
 ## Unreleased
 
+### Documentation
+
+- Added a page on virtual Z gates to the Quil-T docs: frames, the virtual Z construction and its
+  decompositions, and the sign convention of the compiled `RZ` and its consequences for physical
+  parameters. ([#1901](https://github.com/rigetti/pyquil/pull/1901))
+
 ## 4.23.0 (2026-10-30)
 
 ### Changed
