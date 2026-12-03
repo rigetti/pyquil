@@ -829,6 +829,17 @@ Choosing a simulator
   or when the qubit count is too large for a density matrix but a state vector
   still fits. Increase the trajectory count to reduce sampling error.
 
+* Use **``LeakageFrameTrajectorySimulator``** for a qutrit program whose leakage is
+  incoherent: leakage and seepage as jumps, never a coherent 1–2 rotation. Each
+  trajectory carries every qutrit's leakage as a classical bit and its state on qubits,
+  :math:`2^n` amplitudes rather than :math:`3^n`, so it costs about what a qubit
+  simulation does. It simulates each operation followed by an unrecorded measurement of
+  every qutrit's leakage, which is exact for any operation that keeps the leakage sectors
+  apart, leak-conditioned action included (a leaked qutrit that dephases its partner, or
+  makes it leak). Otherwise its ``coherence`` bounds the error: every outcome
+  distribution is within half of it in total variation. Thermal excitation makes the
+  bound small but non-zero, and above ``frame_tolerance`` the simulator refuses.
+
 In all cases, ``max_subsystem_size`` trades compile time against runtime: larger
 groups mean fewer, denser operator applications (faster steady-state runtime) at
 the cost of larger merged matrices and longer compilation. The default (2) is a
