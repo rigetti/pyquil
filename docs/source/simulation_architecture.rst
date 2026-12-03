@@ -833,11 +833,12 @@ Choosing a simulator
   incoherent: leakage and seepage as jumps, never a coherent 1–2 rotation. Each
   trajectory carries every qutrit's leakage as a classical bit and its state on qubits,
   :math:`2^n` amplitudes rather than :math:`3^n`, so it costs about what a qubit
-  simulation does (a 17-qutrit surface code: about 750 times faster than
-  ``TrajectorySimulator``). It is exact for any operation that keeps the leakage sectors
-  apart, leak-conditioned action included (a leaked qutrit that dephases its partner,
-  or makes it leak); it measures what each operation leaves between sectors, which
-  thermal excitation makes slightly non-zero, and refuses above ``frame_tolerance``.
+  simulation does. It simulates each operation followed by an unrecorded measurement of
+  every qutrit's leakage, which is exact for any operation that keeps the leakage sectors
+  apart, leak-conditioned action included (a leaked qutrit that dephases its partner, or
+  makes it leak). Otherwise its ``coherence`` bounds the error: every outcome
+  distribution is within half of it in total variation. Thermal excitation makes the
+  bound small but non-zero, and above ``frame_tolerance`` the simulator refuses.
 
 In all cases, ``max_subsystem_size`` trades compile time against runtime: larger
 groups mean fewer, denser operator applications (faster steady-state runtime) at
