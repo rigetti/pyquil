@@ -431,11 +431,12 @@ must have one entry per parametric gate *occurrence*, and is most easily built w
 than surfacing as an indexing error from JAX.
 
 
-The three simulators
-====================
+The simulators
+==============
 
-All three share the pipeline above and differ only in the state they evolve and
-the operations they admit.
+All of them share the pipeline above and differ only in the state they evolve and
+the operations they admit. ``LeakageSectorTrajectorySimulator`` is a variant of
+the trajectory simulator for qutrit registers (see `Leakage sectors`_).
 
 .. list-table::
    :header-rows: 1
@@ -458,6 +459,11 @@ the operations they admit.
      - ``jit`` + ``grad``
    * - ``TrajectorySimulator``
      - Monte-Carlo sampling
+     - Yes
+     - Yes
+     - ``jit`` only
+   * - ``LeakageSectorTrajectorySimulator``
+     - Sampling qutrits with incoherent leakage, at qubit cost
      - Yes
      - Yes
      - ``jit`` only
@@ -781,6 +787,108 @@ depend only on ``key`` and ``num_trajectories``: ``batch_size`` and the device
 count cannot reach the results. Omitting ``key`` draws fresh entropy, so repeated
 calls accumulate independent samples; pass one to make a run reproducible.
 
+Leakage sectors
+---------------
+
+A trajectory of :math:`n` qutrits holds :math:`3^n` amplitudes, though leakage
+seldom needs them: a qutrit is mostly in its computational subspace,
+:math:`\{|0\rangle, |1\rangle\}`, and otherwise in :math:`|2\rangle`, with little
+coherence between the two. ``LeakageSectorTrajectorySimulator`` exploits this. Each
+trajectory carries every qutrit's **leakage sector** (computational or leaked) as
+a classical bit, and its state on **qubits**, a leaked qutrit's qubit held in
+:math:`|0\rangle`: :math:`2^n` amplitudes, so a qutrit simulation costs about what
+a qubit simulation does.
+
+A sector of :math:`k` qutrits is the bit mask of the leaked ones, qutrit 0 the most
+significant bit, with projector :math:`P_s`. The simulator applies each operation
+followed by an unrecorded measurement of every qutrit's sector, the pinching
+:math:`\Delta(\rho) = \sum_s P_s \rho P_s`. In a trajectory that measurement has an
+outcome, sampled by the Born rule like any other Kraus index, so a trajectory's
+sector is never a superposition or a probability: after each operation it is one
+definite sector, which is why a bit per qutrit describes it. It can change from one
+operation to the next, when a qutrit leaks or seeps, and the probabilities live in
+the ensemble of trajectories. That is exact for any operation that *keeps the
+sectors apart*, mapping a state inside one sector to a mixture over sectors:
+incoherent leakage and seepage (a jump :math:`|2\rangle\langle 1|` and its
+reverse), relaxation and dephasing, gates on the computational levels, and action
+that depends on whether another qutrit of the same operation is leaked (a leaked
+partner that dephases its neighbour, or makes it leak).
+
+A coherent 1–2 rotation does not keep the sectors apart. Nor does thermal
+excitation when it is modelled with the harmonic raising operator
+:math:`a^\dagger = |1\rangle\langle 0| + \sqrt{2}\,|2\rangle\langle 1|`: a single
+jump operator drives the 0–1 and 1–2 transitions together, so it takes
+:math:`\alpha|0\rangle + \beta|1\rangle` to
+:math:`\alpha|1\rangle + \sqrt{2}\,\beta|2\rangle`, a coherent superposition
+across sectors. Relaxation by :math:`a` does not have this problem, since it takes
+each sector into a single one. With one jump operator per transition,
+:math:`|1\rangle\langle 0|` and :math:`|2\rangle\langle 1|`, as the secular
+approximation gives a transmon, whose two transitions differ by the anharmonicity,
+excitation keeps the sectors apart and adds nothing to the bound below.
+
+Each merged operation on :math:`k` qutrits is written by
+:func:`quax.leakage_sector_kraus` as blocks :math:`\mathcal{E}_{ts}`, one Kraus map
+on qubits per input sector :math:`s`, outcome and output sector :math:`t`. The Kraus
+stack of `Trajectory`_ gains an axis of :math:`2^k` input sectors; a trajectory
+gathers the Kraus set of the sector it is in, samples one operator, and decodes
+the sampled index into the measurement outcome and the output sector, which it
+writes back to its leakage bits. Kraus counts stay structural: a unitary
+block has one operator, a Kraus map its own count, and any other channel or an
+instrument :math:`4^k`. ``adapt`` therefore leaves a merged channel as a
+superoperator; as a Kraus map on the qutrits it would carry :math:`9^k`.
+
+When an operation does leave coherence between sectors, dropping it is an error,
+and the simulator bounds it. :func:`quax.leakage_sector_coherence` gives, for one
+operation, the largest over input sectors of the trace norm of the Choi matrix of
+the map the pinching drops. The simulator's ``coherence`` sums it over the
+operations as applied; the state carried by sector is within ``coherence`` of the
+exact one in trace norm, so every outcome distribution is within
+``coherence / 2`` in total variation. Construction raises
+``LeakageCoherenceError``, naming the largest contributions, when ``coherence``
+exceeds ``coherence_tolerance`` (default ``1e-3``). Incoherent leakage gives zero
+to rounding; thermal excitation through :math:`a^\dagger` gives about
+:math:`2\sqrt{2}` times its rate times the duration; a coherent 1–2 rotation gives
+about its angle. Parametric gates must be defined on
+qubits, so they leave :math:`|2\rangle` alone and the bound does not depend on
+the parameters: it is computed once, at construction.
+
+The bound is a worst case in two ways. It compares states including their sector
+coherences, so it is first order in a leakage amplitude, while populations and
+readout statistics err only once a later operation turns that coherence back into
+population. And the Choi trace norm can exceed the diamond norm by up to the
+dimension of the sector, so the bound grows with the number of qutrits an
+operation acts on. Merging never adds error, since a merged operation is pinched
+once rather than after each of its parts: ``max_subsystem_size`` changes the bound,
+but never makes the simulation less exact.
+
+``compute`` returns ``(state, leaked, outcomes)``: the state on ``qubit_dims``,
+one qubit per qutrit; each qutrit's final sector, ``(*ensemble, n_qutrits)`` with 1
+for leaked; and the measurement outcomes as from ``TrajectorySimulator``.
+``initial_state`` takes a ``(state, leaked)`` pair of the same form. ``sample``
+returns outcomes alone, as for the trajectory simulator.
+
+.. code-block:: python
+
+   import jax
+   import numpy as np
+   import quax as qx
+   from pyquil import Program
+   from pyquil.gates import MEASURE, RX
+   from pyquil.noise._channels import Channel
+   from pyquil.noise._noise_model import NoiseModel
+   from pyquil.quilbase import Declare
+   from pyquil.simulation._simulator import LeakageSectorTrajectorySimulator
+
+   # An RX(pi/2) that leaks |1> to |2> incoherently makes qubit 0 a qutrit.
+   leaky = Channel.from_lindbladian(RX(np.pi / 2, 0), qx.lindbladians.leakage(0.01))
+   p = Program(Declare("ro", "BIT", 1), RX(np.pi / 2, 0), MEASURE(0, ("ro", 0)))
+   sim = LeakageSectorTrajectorySimulator(p, noise_model=NoiseModel.from_channels([leaky]))
+
+   sim.coherence   # ~0: incoherent leakage keeps the sectors apart
+   sim.qubit_dims  # (2,): one qubit per qutrit
+   psi, leaked, outcomes = sim.compute(key=jax.random.split(jax.random.key(0), 1000))
+   # leaked has shape (1000, 1): 1 where the trajectory ended in |2>.
+
 
 Numerical precision
 ===================
@@ -828,6 +936,13 @@ Choosing a simulator
   measurements or resets, when you want sampled bitstrings rather than a state,
   or when the qubit count is too large for a density matrix but a state vector
   still fits. Increase the trajectory count to reduce sampling error.
+
+* Use **``LeakageSectorTrajectorySimulator``** for a qutrit program whose leakage is
+  incoherent: leakage and seepage as jumps, never a coherent 1–2 rotation. Each
+  trajectory carries every qutrit's leakage sector as a classical bit and its state on
+  qubits, :math:`2^n` amplitudes rather than :math:`3^n`, so it costs about what a qubit
+  simulation does. Otherwise its ``coherence`` bounds the error, and above
+  ``coherence_tolerance`` the simulator refuses. See `Leakage sectors`_.
 
 In all cases, ``max_subsystem_size`` trades compile time against runtime: larger
 groups mean fewer, denser operator applications (faster steady-state runtime) at
