@@ -32,6 +32,7 @@ from pyquil.simulation._simulator import (
     LeakageCoherenceError,
     LeakageSectorTrajectorySimulator,
     TrajectorySimulator,
+    _check_parametric_gate,
 )
 
 QUTRIT = (3,)
@@ -222,7 +223,7 @@ def test_a_leaked_initial_state_seeps_back():
     """Started leaked, a qutrit that seeps for certain ends in |1>, no longer leaked."""
     channel = Channel.from_lindbladian(I(0), _lindbladian(np.sqrt(50.0) * _ket_bra((1,), (2,), QUTRIT), dims=QUTRIT))
     simulator = LeakageSectorTrajectorySimulator(Program(I(0)), noise_model=NoiseModel.from_channels([channel]))
-    start = qx.StateVector.from_matrix(jnp.array([1.0, 0.0], dtype=complex), simulator.qubit_dims)
+    start = qx.StateVector.from_matrix(jnp.array([1.0, 0.0], dtype=complex), simulator.carried_dims)
     psi, leaked, _ = simulator.compute(None, jax.random.split(jax.random.key(2), 4), (start, jnp.array([1])))
     np.testing.assert_array_equal(np.asarray(leaked), 0)
     np.testing.assert_allclose(np.abs(np.asarray(psi.matrix)), [[0.0, 1.0]] * 4, atol=1e-6)
@@ -275,7 +276,7 @@ def test_coherent_leakage_is_refused():
     sigma_x12 = _ket_bra((1,), (2,), QUTRIT) + _ket_bra((2,), (1,), QUTRIT)
     channel = Channel.from_lindbladian(RX(np.pi / 2, 0), _rx_noise(hamiltonian=0.3 * sigma_x12))
     program = Program(RX(np.pi / 2, 0))
-    with pytest.raises(LeakageCoherenceError, match="qutrits \\(0,\\)"):
+    with pytest.raises(LeakageCoherenceError, match="qudits \\(0,\\)"):
         LeakageSectorTrajectorySimulator(program, noise_model=NoiseModel.from_channels([channel]))
     loose = LeakageSectorTrajectorySimulator(
         program, noise_model=NoiseModel.from_channels([channel]), coherence_tolerance=float("inf")
@@ -284,8 +285,85 @@ def test_coherent_leakage_is_refused():
 
 
 def test_a_qubit_register_is_refused():
-    with pytest.raises(ValueError, match="register of qutrits"):
+    with pytest.raises(ValueError, match="nothing to carry by sector"):
         LeakageSectorTrajectorySimulator(Program(RX(np.pi, 0)))
+
+
+def _hybrid_program() -> tuple[Program, NoiseModel]:
+    """Qutrit 0 rotated coherently between 1 and 2; qutrit 1 leaking incoherently; a CZ between them."""
+    sigma_x12 = _ket_bra((1,), (2,), QUTRIT) + _ket_bra((2,), (1,), QUTRIT)
+    program = Program(Declare("ro", "BIT", 2), RX(np.pi / 2, 0), RX(np.pi / 2, 1), CZ(0, 1), RX(np.pi / 2, 0))
+    program += [MEASURE(q, ("ro", q)) for q in range(2)]
+    confusion = np.array([[0.95, 0.04, 0.2], [0.05, 0.96, 0.3], [0.0, 0.0, 0.5]])
+    channels = [
+        Channel.from_lindbladian(RX(np.pi / 2, 0), _rx_noise(hamiltonian=0.3 * sigma_x12)),
+        Channel.from_lindbladian(RX(np.pi / 2, 1), _rx_noise()),
+        Channel.from_lindbladian(CZ(0, 1), _cz_noise()),
+    ]
+    channels += [MeasurementChannel.from_confusion_and_transition(MEASURE(q, ("ro", q)), confusion) for q in range(2)]
+    return program, NoiseModel.from_channels(channels)
+
+
+def test_a_qutrit_left_whole_keeps_its_coherent_leakage():
+    """Leave whole the qutrit a 1-2 rotation acts on: exact, where splitting it by leakage is refused."""
+    program, noise_model = _hybrid_program()
+    with pytest.raises(LeakageCoherenceError):
+        LeakageSectorTrajectorySimulator(program, noise_model=noise_model)
+    simulator = LeakageSectorTrajectorySimulator(
+        program, noise_model=noise_model, sectors=[qx.Sectors.trivial(3), qx.Sectors.leakage()]
+    )
+    assert simulator.coherence < 1e-10
+    assert simulator.carried_dims == (3, 2)
+    assert simulator.labelled_qudits == (1,)
+    exact = np.asarray(DensityMatrixSimulator(program, noise_model=noise_model).outcome_probabilities())
+    assert exact[2].sum() > 0.05 and exact[:, 2].sum() > 0.01  # both kinds of leakage are exercised
+    _assert_sampled(simulator, exact, 100_000, seed=17)
+    psi, labels, outcomes = simulator.compute(None, jax.random.split(jax.random.key(0), 8))
+    assert psi.dims == (3, 2) and labels.shape == (8, 1) and outcomes.shape == (8, 2)
+
+
+def test_a_register_of_qubits_and_qutrits():
+    """A qubit beside a leaking qutrit: the qubit carries no label, and the distribution is exact."""
+    program = Program(Declare("ro", "BIT", 2), RX(np.pi / 2, 0), RX(np.pi / 2, 1), CZ(0, 1), RX(np.pi / 2, 1))
+    program += [MEASURE(q, ("ro", q)) for q in range(2)]
+    confusion = np.array([[0.95, 0.04, 0.2], [0.05, 0.96, 0.3], [0.0, 0.0, 0.5]])
+    noise_model = NoiseModel.from_channels(
+        [
+            Channel.from_lindbladian(RX(np.pi / 2, 1), _rx_noise()),
+            MeasurementChannel.from_confusion_and_transition(MEASURE(1, ("ro", 1)), confusion),
+        ]
+    )
+    simulator = LeakageSectorTrajectorySimulator(program, noise_model=noise_model)
+    assert simulator.dims == (2, 3)
+    assert simulator.carried_dims == (2, 2)
+    assert simulator.labelled_qudits == (1,)
+    exact = np.asarray(DensityMatrixSimulator(program, noise_model=noise_model).outcome_probabilities())
+    assert exact[:, 2].sum() > 0.01
+    _assert_sampled(simulator, exact, 50_000, seed=19)
+
+
+def test_sectors_that_do_not_fit_the_register_are_refused():
+    program, noise_model = _hybrid_program()
+    with pytest.raises(ValueError, match="2 qudits"):
+        LeakageSectorTrajectorySimulator(program, noise_model=noise_model, sectors=[qx.Sectors.leakage()])
+    with pytest.raises(ValueError, match="dimension 2"):
+        LeakageSectorTrajectorySimulator(
+            program, noise_model=noise_model, sectors=[qx.Sectors.trivial(2), qx.Sectors.leakage()]
+        )
+    with pytest.raises(ValueError, match="carried at its own dimension"):
+        LeakageSectorTrajectorySimulator(
+            program, noise_model=noise_model, sectors=[qx.Sectors.from_levels([[0, 1, 2]], 3, 4), qx.Sectors.leakage()]
+        )
+
+
+def test_a_parametric_gate_must_stay_in_one_sector():
+    leakage, whole = [qx.Sectors.leakage()], [qx.Sectors.trivial(3)]
+    on_qubit = qx.Unitary.from_matrix(jnp.eye(2, dtype=complex), ((2,), (2,)))
+    on_qutrit = qx.Unitary.from_matrix(jnp.eye(3, dtype=complex), ((3,), (3,)))
+    _check_parametric_gate(on_qubit, (0,), leakage)
+    _check_parametric_gate(on_qutrit, (0,), whole)
+    with pytest.raises(ValueError, match="span more than one of its sectors"):
+        _check_parametric_gate(on_qutrit, (0,), leakage)
 
 
 # ──────────────────────────────────────────────
@@ -361,7 +439,7 @@ def test_stochastic_leakage_and_seepage_are_exact(max_subsystem_size, start_leak
     rho0 = qx.DensityMatrix.from_matrix(jnp.asarray(_ket_bra((level,), (level,), QUTRIT)), QUTRIT)
     exact = np.asarray(DensityMatrixSimulator(program, noise_model=noise_model).compute(initial_state=rho0).matrix)
     start = (
-        qx.StateVector.from_matrix(jnp.array([1.0, 0.0], dtype=complex), simulator.qubit_dims),
+        qx.StateVector.from_matrix(jnp.array([1.0, 0.0], dtype=complex), simulator.carried_dims),
         jnp.array([int(start_leaked)]),
     )
     psi, leaked, _ = simulator.compute(None, jax.random.split(jax.random.key(17), shots), start)
@@ -440,7 +518,7 @@ def test_a_cz_on_a_leaked_initial_state():
 
     simulator = LeakageSectorTrajectorySimulator(program, noise_model=noise_model)
     start = (
-        qx.StateVector.from_matrix(jnp.asarray(np.kron([1.0, 0.0], plus)), simulator.qubit_dims),
+        qx.StateVector.from_matrix(jnp.asarray(np.kron([1.0, 0.0], plus)), simulator.carried_dims),
         jnp.array([1, 0]),
     )
     psi, leaked, _ = simulator.compute(None, jax.random.split(jax.random.key(29), 8), start)

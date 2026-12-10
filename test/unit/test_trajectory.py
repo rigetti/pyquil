@@ -23,6 +23,8 @@ the trajectory simulator's ``resolve``/``compress``/``adapt`` pipeline.  Compres
     The simulators are **big-endian**: ``qubits[0]`` is the most significant subsystem.
 """
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -527,17 +529,8 @@ class TestSampleProgramTrajectories:
 
         assert _default_batch_size(sim._layout, jnp.complex128, 7, 1) == 7
         assert _default_batch_size(sim._layout, jnp.complex128, 10_000, 4) == 2_500
-        wide = _KrausStackLayout.from_plan(sim.plan, sim._resolution.ops, sim.dims)
-        huge = _KrausStackLayout(
-            dims=(2,) * 30,
-            subsystems=wide.subsystems,
-            bases=wide.bases,
-            branch_index=wide.branch_index,
-            base_max_k=wide.base_max_k,
-            block_sizes=wide.block_sizes,
-            measure_positions=wide.measure_positions,
-            d_max=wide.d_max,
-        )
+        wide = _KrausStackLayout.from_plan(sim.plan, sim._resolution.ops, sim._sectors)
+        huge = dataclasses.replace(wide, dims=(2,) * 30)
         assert _default_batch_size(huge, jnp.complex128, 10_000, 1) == 1
 
 
