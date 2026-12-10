@@ -534,7 +534,7 @@ class TestSampleProgramTrajectories:
             bases=wide.bases,
             branch_index=wide.branch_index,
             base_max_k=wide.base_max_k,
-            divisors=wide.divisors,
+            block_sizes=wide.block_sizes,
             measure_positions=wide.measure_positions,
             d_max=wide.d_max,
         )
@@ -1355,7 +1355,7 @@ class TestTrajectoryInitialState:
 
     def test_a_mismatched_register_is_rejected(self):
         simulator = TrajectorySimulator(Program(X(0)), qubits=[0])
-        with pytest.raises(ValueError, match=r"dims \(2, 2\) but this simulator's register is \(2,\)"):
+        with pytest.raises(ValueError, match=r"dims \(2, 2\) but this simulator evolves \(2,\)"):
             simulator.compute(None, jax.random.key(0), qx.zero_state_vector(dims=(2, 2)))
 
     def test_the_initial_state_is_cast_to_the_evolution_dtype(self):
