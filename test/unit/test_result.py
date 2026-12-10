@@ -30,7 +30,7 @@ def test_bitstrings_to_expectations():
     )
 
 
-@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.uint64])
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.uint64, bool])
 def test_bitstrings_to_expectations_unsigned(dtype):
     bitstrings = np.array([[0, 0], [0, 1], [1, 0], [1, 1]], dtype=dtype)
 

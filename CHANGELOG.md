@@ -11,16 +11,16 @@ A pull request that changes something a user would notice adds a bullet under
 
 ## Unreleased
 
+### Fixes
+
+- `bitstrings_to_expectations` maps `1` to `-1` correctly for unsigned bitstring arrays.
+
 ## 4.23.0 (2026-10-30)
 
 ### Changed
 
 - Updated QCS SDK to 0.31.1. Update QCS SDK for benchmarking campaign. Required for single-use
   refresh tokens.
-
-### Fixes
-
-- `bitstrings_to_expectations` maps `1` to `-1` correctly for unsigned bitstring arrays.
 
 ## 4.22.0 (2026-10-08)
 
