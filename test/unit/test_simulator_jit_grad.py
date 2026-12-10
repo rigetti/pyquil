@@ -171,6 +171,22 @@ class TestStateVectorJitAndGrad:
             assert analytic[index] == pytest.approx(float(_central_difference(trace_real, params, index)), abs=_FD_TOL)
 
 
+@pytest.mark.parametrize("num_gates", [1, 2, 3, 4, 5])
+def test_the_evolution_scan_handles_any_number_of_operations(num_gates):
+    """The scan runs two operations per iteration; an odd count leaves one over."""
+    program = Program(Declare("theta", "REAL", num_gates))
+    for i in range(num_gates):
+        # Alternate qubits so neighbouring gates do not merge into one operation.
+        program += (RX, RY)[i % 2](MemoryReference("theta", i), i % 2)
+    params = jnp.linspace(0.2, 1.4, num_gates)
+    sim = PureStateVectorSimulator(program, max_subsystem_size=0)
+    assert len(sim.plan.groups) == num_gates
+    expected = np.asarray(sim.unitary(params).matrix)[:, 0]
+    np.testing.assert_allclose(np.asarray(sim.compute(params).matrix), expected, atol=1e-12)
+    rho = DensityMatrixSimulator(program, max_subsystem_size=0).compute(params)
+    np.testing.assert_allclose(np.asarray(rho.matrix), np.outer(expected, expected.conj()), atol=1e-12)
+
+
 class TestDensityMatrixJitAndGrad:
     @pytest.fixture
     def sim(self):

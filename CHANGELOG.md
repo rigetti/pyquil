@@ -13,6 +13,11 @@ for them, not how it was implemented.
 
 ## Unreleased
 
+### Changed
+
+- The simulators' evolution scans run two operations per `lax.scan` iteration. A scan copies the
+  state once per iteration, so this halves that cost. Results are unchanged.
+
 ### Documentation
 
 - The hosted docs at pyquil-docs.rigetti.com update again: every Read the Docs build since 4.17.0
