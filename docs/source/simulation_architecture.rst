@@ -805,6 +805,9 @@ The simulators never change JAX's global precision settings; two of them matter 
   compile) on top of an exactly-computed Kraus set. Note that it is not merely "the same
   answer, less precisely": the categorical draw over float32 logits differs from the float64
   one, so individual trajectories differ and only the statistics agree.
+  ``PureStateVectorSimulator`` takes ``evolution_dtype`` too. There it is the same answer, less
+  precisely, in half the memory: a 30-qubit state is 16 GiB at ``complex128`` and 8 GiB at
+  ``complex64``.
 
 * **Matrix-multiplication precision.** On GPUs and TPUs, JAX's default matmul precision
   allows reduced-precision passes (TF32 or bfloat16) unless ``jax_default_matmul_precision``
