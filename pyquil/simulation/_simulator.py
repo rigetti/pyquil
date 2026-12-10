@@ -71,7 +71,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, ClassVar, Generic, TypeAlias, TypeVar, cast, final
+from typing import Any, ClassVar, Generic, NamedTuple, TypeAlias, TypeVar, cast, final
 
 import jax
 import jax.numpy as jnp
@@ -1441,6 +1441,11 @@ _TrajectoryRun: TypeAlias = Callable[[Array, qx.StateVector, Array, Array], tupl
 _KrausBranch: TypeAlias = Callable[[Array, Array, qx.StateVector, Array, Array], tuple[qx.StateVector, Array, Array]]
 
 
+def _is_unitary_group(members: Sequence[ExpandedOp]) -> bool:
+    """Whether a merged group fuses only unitaries, and so needs no Kraus sampling."""
+    return all(isinstance(member, ParametricGate | qx.Unitary) for member in members)
+
+
 def _kraus_count(members: Sequence[ExpandedOp], base_dim: int) -> tuple[int, int, bool]:
     """Derive a merged group's Kraus count from its members' *types* alone.
 
@@ -1464,7 +1469,7 @@ def _kraus_count(members: Sequence[ExpandedOp], base_dim: int) -> tuple[int, int
     """
     # A ParametricGate is a resolver callable, not a quax operator, so it has no ``dims``; the
     # unitary test has to come first.
-    if all(isinstance(member, ParametricGate | qx.Unitary) for member in members):
+    if _is_unitary_group(members):
         return 1, 1, False
     if len(members) == 1 and isinstance(members[0], qx.QuantumInstrument):
         per_outcome = base_dim**2
@@ -1493,7 +1498,7 @@ def _sector_kraus_count(members: Sequence[ExpandedOp], k: int) -> tuple[int, int
     :return: ``(kraus_count, block_size, is_measurement)``: operators per input sector, and ``m``.
     """
     is_measure = len(members) == 1 and isinstance(members[0], qx.QuantumInstrument)
-    if all(isinstance(member, ParametricGate | qx.Unitary) for member in members):
+    if _is_unitary_group(members):
         block_size, n_outcomes = 1, 1
     elif len(members) == 1 and isinstance(members[0], qx.KrausMap):
         block_size, n_outcomes = members[0].matrix.shape[-3], 1
@@ -1512,6 +1517,35 @@ def _leakage_sector_matrix(op: CircuitOp) -> Array:
     """
     blocks: Array = qx.leakage_sector_kraus(op).matrix
     return blocks.reshape(blocks.shape[0], -1, *blocks.shape[-2:])
+
+
+class _Branches(NamedTuple):
+    """The switch branches of a layout; see :func:`_assign_branches`."""
+
+    bases: tuple[tuple[int, ...], ...]
+    branch_index: tuple[int, ...]
+    base_max_k: tuple[int, ...]
+    base_unitary: tuple[bool, ...]
+
+
+def _assign_branches(operations: Sequence[tuple[tuple[int, ...], int, bool]]) -> _Branches:
+    """Assign each operation, given as ``(subsystem, kraus_count, is_unitary)``, to a switch branch.
+
+    A subsystem gets one branch for its unitaries and another for everything else. A unitary is
+    applied directly, with nothing to sample; sharing a branch would pad it to the largest Kraus
+    set on its subsystem.
+    """
+    keys = [(subsystem, unitary) for subsystem, _, unitary in operations]
+    index = {key: position for position, key in enumerate(dict.fromkeys(keys))}
+    base_max_k = [1] * len(index)
+    for key, (_, count, _) in zip(keys, operations, strict=True):
+        base_max_k[index[key]] = max(base_max_k[index[key]], count)
+    return _Branches(
+        bases=tuple(subsystem for subsystem, _ in index),
+        branch_index=tuple(index[key] for key in keys),
+        base_max_k=tuple(base_max_k),
+        base_unitary=tuple(unitary for _, unitary in index),
+    )
 
 
 @dataclass(frozen=True)
@@ -1534,12 +1568,14 @@ class _KrausStackLayout:
     :param dims: Dimensions of the state the kernel evolves: the register, or one qubit per
         qutrit when carrying leakage sectors.
     :param subsystems: The subsystem each operation acts on, in application order.
-    :param bases: The distinct subsystems, in first-seen order (one switch branch each).
+    :param bases: The subsystem of each switch branch, in first-seen order.  A subsystem appears
+        twice when it carries both unitary and non-unitary operations (see :func:`_assign_branches`).
     :param branch_index: For each operation, its index into ``bases``.
     :param base_max_k: Kraus operators each base needs, one entry per entry of ``bases``.
     :param block_sizes: Per-operation Kraus operators per block: per outcome, and with leakage
         sectors per output sector too.  A measurement outcome is ``index // (out_sectors * block)``.
     :param measure_positions: Indices of the measurement operations, in outcome-column order.
+    :param base_unitary: Whether each branch holds only unitaries, one entry per entry of ``bases``.
     :param d_max: Matrix dimension per stack row.
     :param leakage_sectors: Whether trajectories carry each qutrit's leakage as a classical bit.
     """
@@ -1549,6 +1585,7 @@ class _KrausStackLayout:
     bases: tuple[tuple[int, ...], ...]
     branch_index: tuple[int, ...]
     base_max_k: tuple[int, ...]
+    base_unitary: tuple[bool, ...]
     block_sizes: tuple[int, ...]
     measure_positions: tuple[int, ...]
     d_max: int
@@ -1609,8 +1646,7 @@ class _KrausStackLayout:
         """
         dims = tuple(dims)
         evolved = (2,) * len(dims) if leakage_sectors else dims
-        base_of = {base: i for i, base in enumerate(plan.bases)}
-        base_max_k = [1] * len(plan.bases)
+        branch_entries: list[tuple[tuple[int, ...], int, bool]] = []
         block_sizes: list[int] = []
         measure_positions: list[int] = []
         for position, (nodes, subsystem) in enumerate(plan.groups):
@@ -1619,8 +1655,8 @@ class _KrausStackLayout:
                 count, block, is_measure = _sector_kraus_count(members, len(subsystem))
             else:
                 count, block, is_measure = _kraus_count(members, math.prod(dims[q] for q in subsystem))
-            index = base_of[subsystem]
-            base_max_k[index] = max(base_max_k[index], count)
+            # With leakage sectors even a unitary samples: it is a Kraus set per input sector.
+            branch_entries.append((subsystem, count, not leakage_sectors and _is_unitary_group(members)))
             block_sizes.append(block)
             if is_measure:
                 measure_positions.append(position)
@@ -1628,15 +1664,14 @@ class _KrausStackLayout:
         # two independent measurements in either order (see the warning on ``MergePlan``), so
         # each position is ordered by the program index its group carries.
         measure_positions.sort(key=lambda position: plan.groups[position][0][0])
+        branches = _assign_branches(branch_entries)
         return cls(
             dims=evolved,
             subsystems=tuple(subsystem for _, subsystem in plan.groups),
-            bases=plan.bases,
-            branch_index=plan.op_index,
-            base_max_k=tuple(base_max_k),
+            **branches._asdict(),
             block_sizes=tuple(block_sizes),
             measure_positions=tuple(measure_positions),
-            d_max=max((math.prod(evolved[q] for q in base) for base in plan.bases), default=1),
+            d_max=max((math.prod(evolved[q] for q in base) for base in branches.bases), default=1),
             leakage_sectors=leakage_sectors,
         )
 
@@ -1664,9 +1699,7 @@ class _KrausStackLayout:
         """
         dims = tuple(dims)
         subsystems: list[tuple[int, ...]] = []
-        bases: dict[tuple[int, ...], int] = {}
-        branch_index: list[int] = []
-        base_max_k: list[int] = []
+        branch_entries: list[tuple[tuple[int, ...], int, bool]] = []
         block_sizes: list[int] = []
         measure_positions: list[int] = []
         d_max = 1
@@ -1674,12 +1707,7 @@ class _KrausStackLayout:
             subsystem = tuple(subsystem)
             mat, divisor, is_measure = _op_to_kraus_matrix(_promote_to_register(op, subsystem, dims))
             subsystems.append(subsystem)
-            if subsystem not in bases:
-                bases[subsystem] = len(bases)
-                base_max_k.append(1)
-            index = bases[subsystem]
-            branch_index.append(index)
-            base_max_k[index] = max(base_max_k[index], mat.shape[0])
+            branch_entries.append((subsystem, mat.shape[0], isinstance(op, qx.Unitary)))
             block_sizes.append(divisor)
             if is_measure:
                 measure_positions.append(i)
@@ -1691,9 +1719,7 @@ class _KrausStackLayout:
         return cls(
             dims=dims,
             subsystems=tuple(subsystems),
-            bases=tuple(bases),
-            branch_index=tuple(branch_index),
-            base_max_k=tuple(base_max_k),
+            **_assign_branches(branch_entries)._asdict(),
             block_sizes=tuple(block_sizes),
             measure_positions=tuple(measure_positions),
             d_max=d_max,
@@ -1763,6 +1789,27 @@ def _kraus_branch(
         out_sector = (index // block_size) % 2**k
         leaked = leaked.at[..., list(base)].set((out_sector[..., None] // place_values) % 2)
     return psi, leaked, index
+
+
+def _unitary_branch(
+    base: tuple[int, ...],
+    base_dims: tuple[int, ...],
+    op_mat: Array,
+    block_size: Array,
+    psi: qx.StateVector,
+    leaked: Array,
+    key: Array,
+) -> tuple[qx.StateVector, Array, Array]:
+    """Apply one stack row to *psi* as a unitary on *base*; the sampled index is always zero.
+
+    A unitary has a single Kraus operator of unit Born probability, so there is nothing to
+    sample and nothing to renormalise.  Layouts with leakage sectors never use this branch, so
+    *leaked* passes through unchanged; *block_size* and *key* are accepted, and ignored, to match
+    :func:`_kraus_branch`.
+    """
+    db = math.prod(base_dims)
+    unitary = qx.Unitary.from_matrix(op_mat[0, 0, :db, :db], (base_dims, base_dims))
+    return qx.targeted_apply_unitary(unitary, psi, base), leaked, jnp.zeros(psi.ensemble_size, dtype=jnp.int32)
 
 
 def _fold_keys(keys: Array, i: Array) -> Array:
@@ -1867,8 +1914,10 @@ def _build_trajectory_kernel(layout: _KrausStackLayout) -> _TrajectoryRun:
     if layout.n_ops == 0:
         return _run_empty
     branches = tuple(
-        partial(_kraus_branch, base, tuple(layout.dims[q] for q in base), k, layout.leakage_sectors)
-        for base, k in zip(layout.bases, layout.base_max_k, strict=True)
+        partial(_unitary_branch, base, tuple(layout.dims[q] for q in base))
+        if is_unitary
+        else partial(_kraus_branch, base, tuple(layout.dims[q] for q in base), k, layout.leakage_sectors)
+        for base, k, is_unitary in zip(layout.bases, layout.base_max_k, layout.base_unitary, strict=True)
     )
     run = jax.custom_jvp(partial(_run_trajectory, layout, branches))
     run.defjvp(_reject_differentiation)
