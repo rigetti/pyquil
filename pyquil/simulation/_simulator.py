@@ -1983,8 +1983,10 @@ class LeakageSectorTrajectorySimulator(TrajectorySimulator):
     rather than ``3**n``, so a qutrit simulation costs about what a qubit one does.
 
     It simulates each operation followed by an unrecorded measurement of every qutrit's
-    leakage sector, :math:`\Delta(\rho) = \sum_s P_s \rho P_s`.  A trajectory starts in one
-    sector and stays in one, which is why a bit per qutrit describes it.  Each merged operation
+    leakage sector, :math:`\Delta(\rho) = \sum_s P_s \rho P_s`.  A trajectory samples that
+    measurement's outcome, so after each operation its sector is definite, never a superposition
+    or a probability, which is why a bit per qutrit describes it; leakage and seepage change it
+    from one operation to the next.  Each merged operation
     is written per input sector with :func:`quax.leakage_sector_kraus`.
 
     This is exact for any operation that never leaves a coherent superposition of computational
@@ -1995,8 +1997,9 @@ class LeakageSectorTrajectorySimulator(TrajectorySimulator):
     operations as applied, each the largest over its input sectors, and every outcome distribution
     is within ``coherence / 2`` of the exact one in total variation.  The bound is a worst case:
     it is first order in a leakage amplitude, while outcome statistics err only once a later
-    operation turns the dropped coherence back into population.  A coherent 1–2 rotation makes the bound large; thermal
-    excitation makes it small but non-zero.  Merging operations can only make the simulation more
+    operation turns the dropped coherence back into population.  A coherent 1–2 rotation makes the bound large;
+    thermal excitation through the harmonic :math:`a^\dagger` makes it small but non-zero, and through one
+    jump operator per transition leaves it zero.  Merging operations can only make the simulation more
     exact, so ``max_subsystem_size`` changes the bound but never adds error.
 
     Parametric gates must be defined on qubits, so that they act on the computational levels
