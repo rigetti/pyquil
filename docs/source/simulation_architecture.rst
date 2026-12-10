@@ -840,15 +840,14 @@ qutrits as a superoperator; as a Kraus map on the qutrits it would carry
 
 When an operation does leave coherence between sectors, dropping it is an error,
 and the simulator bounds it. :func:`quax.sector_coherence` gives, for one
-operation, the largest over input sectors of the trace norm of the Choi matrix of
-the map the pinching drops. The simulator's ``coherence`` sums it over the
+operation, a bound on the diamond norm of the map the pinching drops. The simulator's ``coherence`` sums it over the
 operations as applied; the state carried by sector is within ``coherence`` of the
 exact one in trace norm, so every outcome distribution is within
 ``coherence / 2`` in total variation. Construction raises
 ``LeakageCoherenceError``, naming the largest contributions, when ``coherence``
 exceeds ``coherence_tolerance`` (default ``1e-3``). Incoherent leakage gives zero
 to rounding; thermal excitation through :math:`a^\dagger` gives about
-:math:`2\sqrt{2}` times its rate times the duration; a coherent 1–2 rotation gives
+:math:`\sqrt{2}` times its rate times the duration; a coherent 1–2 rotation gives
 about its angle. Parametric gates must be defined on
 qubits, so they leave :math:`|2\rangle` alone and the bound does not depend on
 the parameters: it is computed once, at construction. (In general, a parametric
@@ -857,9 +856,9 @@ gate's levels on a split qudit must lie inside one of its sectors.)
 The bound is a worst case in two ways. It compares states including their sector
 coherences, so it is first order in a leakage amplitude, while populations and
 readout statistics err only once a later operation turns that coherence back into
-population. And the Choi trace norm can exceed the diamond norm by up to the
-dimension of the sector, so the bound grows with the number of qutrits an
-operation acts on. Merging never adds error, since a merged operation is pinched
+population. And for an operation that spreads one input over many sectors it can
+exceed the diamond norm. Qudits an operation leaves alone do not change it.
+Merging never adds error, since a merged operation is pinched
 once rather than after each of its parts: ``max_subsystem_size`` changes the bound,
 but never makes the simulation less exact.
 
@@ -873,11 +872,11 @@ for the trajectory simulator.
 Sectors per qudit
 ~~~~~~~~~~~~~~~~~
 
-How each qudit is split is data, a :class:`quax.Sectors` per register qudit: a
-stack of partial isometries :math:`V_s` from the carried space onto each sector.
+How each qudit is split is data, a :class:`quax.Sectors` per register qudit: its
+levels, in groups, each group carried on the leading states of the carried space.
 ``Sectors.leakage()`` is the split above; ``Sectors.trivial(d)`` leaves a qudit
-whole, carried on all :math:`d` levels with no label; ``Sectors.from_levels`` and
-``Sectors.from_matrix`` build others. By default every qutrit is split by leakage
+whole, carried on all :math:`d` levels with no label; ``Sectors(levels)`` builds
+others. By default every qutrit is split by leakage
 and any other qudit is left whole, so a register may mix qubits and qutrits, the
 qubits costing nothing extra. An operation on qudits that are all whole is
 sampled exactly as in ``TrajectorySimulator``; ``TrajectorySimulator`` is the

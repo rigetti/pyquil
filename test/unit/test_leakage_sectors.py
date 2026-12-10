@@ -350,10 +350,6 @@ def test_sectors_that_do_not_fit_the_register_are_refused():
         LeakageSectorTrajectorySimulator(
             program, noise_model=noise_model, sectors=[qx.Sectors.trivial(2), qx.Sectors.leakage()]
         )
-    with pytest.raises(ValueError, match="carried at its own dimension"):
-        LeakageSectorTrajectorySimulator(
-            program, noise_model=noise_model, sectors=[qx.Sectors.from_levels([[0, 1, 2]], 3, 4), qx.Sectors.leakage()]
-        )
 
 
 def test_a_parametric_gate_must_stay_in_one_sector():
