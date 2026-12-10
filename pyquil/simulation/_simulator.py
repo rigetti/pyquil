@@ -96,6 +96,12 @@ from pyquil.simulation._resolver import (
 #: The state a differentiable simulator evolves.
 StateT = TypeVar("StateT", qx.StateVector, qx.DensityMatrix)
 
+#: Operations a state-evolution scan runs per iteration.  ``lax.scan`` copies its carry, the
+#: state, once per iteration: a pass over the state, which is what applying an operation should
+#: cost.  Two operations per iteration share that copy.  More gain nothing further and compile
+#: more slowly.
+_SCAN_UNROLL = 2
+
 
 # ══════════════════════════════════════════════════════════
 # Base class
@@ -547,11 +553,20 @@ class _DifferentiableSimulator(ProgramSimulator, Generic[StateT]):
     def _pre_measurement_state(self, params: Array | None, initial_state: StateT | None = None) -> StateT:
         """Evolve the initial state through the operator stack, terminal measurements excluded."""
         state = self._state0 if initial_state is None else self._validated_initial_state(initial_state)
+        state = self._cast_state(state)
         # No operations (e.g. empty program): the initial state is the result, and
         # ``lax.switch`` cannot be given zero branches.
         if not self._branches:
             return state
-        return self._apply(state, self._build_stack(self._default_params(params)))
+        return self._apply(state, self._cast_stack(self._build_stack(self._default_params(params))))
+
+    def _cast_state(self, state: StateT) -> StateT:
+        """Cast the state to the precision it evolves in.  A hook: the default leaves it alone."""
+        return state
+
+    def _cast_stack(self, op_stack: Array) -> Array:
+        """Cast the operator stack to the precision the state evolves in.  A hook, as :meth:`_cast_state`."""
+        return op_stack
 
     @final
     def _validated_initial_state(self, state: StateT) -> StateT:
@@ -612,7 +627,7 @@ class _DifferentiableSimulator(ProgramSimulator, Generic[StateT]):
             op_mat, sidx = xs
             return jax.lax.switch(sidx, branches, op_mat, state), None
 
-        state, _ = jax.lax.scan(body, state, (op_stack, self._idx_arr))
+        state, _ = jax.lax.scan(body, state, (op_stack, self._idx_arr), unroll=_SCAN_UNROLL)
         return state
 
 
@@ -884,6 +899,7 @@ class PureStateVectorSimulator(_DifferentiableSimulator[qx.StateVector]):
         qubits: Sequence[int] | None = None,
         *,
         max_subsystem_size: int = 2,
+        evolution_dtype: Any | None = None,
     ) -> None:
         """Prepare a pure-state simulator for a gate-only program.
 
@@ -894,8 +910,16 @@ class PureStateVectorSimulator(_DifferentiableSimulator[qx.StateVector]):
             ordering is big-endian.
         :param max_subsystem_size: Compressor merge budget; performance only. See
             :meth:`ProgramSimulator.__init__`.
-        :raises ValueError: If the program contains a non-unitary operation.
+        :param evolution_dtype: Complex dtype the state evolves in, e.g. ``jnp.complex64``, which
+            halves the memory of the state. The gates are built and merged at JAX's default
+            precision and cast with the state; a caller's ``initial_state`` is cast too.
+            :meth:`unitary` is not affected. ``None`` (the default) keeps the JAX default
+            throughout.
+        :raises ValueError: If the program contains a non-unitary operation, or
+            ``evolution_dtype`` is not a complex dtype.
         """
+        # Before the base constructor, which builds the initial state.
+        self.evolution_dtype = _complex_dtype(evolution_dtype)
         super().__init__(program, qubits, noise_model=None, max_subsystem_size=max_subsystem_size)
 
     @property
@@ -928,7 +952,15 @@ class PureStateVectorSimulator(_DifferentiableSimulator[qx.StateVector]):
                 )
 
     def _initial_state(self) -> qx.StateVector:
-        return qx.zero_state_vector(dims=self.dims)
+        return _zero_state_vector(self.dims, (), self.evolution_dtype)
+
+    def _cast_state(self, state: qx.StateVector) -> qx.StateVector:
+        if state.data.dtype == self.evolution_dtype:
+            return state
+        return qx.StateVector.from_matrix(state.matrix.astype(self.evolution_dtype), self.dims)
+
+    def _cast_stack(self, op_stack: Array) -> Array:
+        return op_stack.astype(self.evolution_dtype)
 
     def _make_branch(
         self, base: tuple[int, ...], base_dims: tuple[int, ...], total_dim: int
@@ -1686,7 +1718,7 @@ def _run_trajectory(
     # Build-time constants stay NumPy: they are baked into the executable as literals, so there
     # is no reason to allocate a device array for them.
     xs = (op_stack, np.asarray(layout.branch_index, dtype=np.int32), np.arange(layout.n_ops, dtype=np.int32))
-    psi, sampled = jax.lax.scan(partial(_scan_body, branches, key), psi, xs)
+    psi, sampled = jax.lax.scan(partial(_scan_body, branches, key), psi, xs, unroll=_SCAN_UNROLL)
     if layout.measure_positions:
         outcomes = jnp.stack([sampled[p] // layout.divisors[p] for p in layout.measure_positions], axis=-1)
     else:

@@ -171,6 +171,69 @@ class TestStateVectorJitAndGrad:
             assert analytic[index] == pytest.approx(float(_central_difference(trace_real, params, index)), abs=_FD_TOL)
 
 
+class TestStateVectorEvolutionDtype:
+    """``evolution_dtype`` sets the precision of the state; the gates are built at the default."""
+
+    def test_single_precision_state_matches_the_default(self):
+        program = _parametric_program(5, n_qubits=3)
+        params = jnp.array([0.3, 1.1, 0.7, -0.4, 2.0])
+        reference = PureStateVectorSimulator(program).compute(params)
+        single = PureStateVectorSimulator(program, evolution_dtype=jnp.complex64).compute(params)
+        assert reference.data.dtype == jnp.result_type(complex)
+        assert single.data.dtype == jnp.complex64
+        np.testing.assert_allclose(np.asarray(single.matrix), np.asarray(reference.matrix), atol=1e-6)
+
+    def test_initial_state_is_cast(self):
+        program = _parametric_program(2, n_qubits=2)
+        params = jnp.array([0.3, 1.1])
+        sim = PureStateVectorSimulator(program, evolution_dtype=jnp.complex64)
+        start = PureStateVectorSimulator(Program(H(0), CNOT(0, 1))).compute()
+        assert start.data.dtype == jnp.result_type(complex)
+        out = sim.compute(params, initial_state=start)
+        assert out.data.dtype == jnp.complex64
+        reference = PureStateVectorSimulator(program).compute(params, initial_state=start)
+        np.testing.assert_allclose(np.asarray(out.matrix), np.asarray(reference.matrix), atol=1e-6)
+
+    def test_an_empty_program_returns_the_state_at_the_evolution_dtype(self):
+        sim = PureStateVectorSimulator(Program(), evolution_dtype=jnp.complex64)
+        assert sim.compute().data.dtype == jnp.complex64
+
+    def test_jit_and_grad_in_single_precision(self):
+        program = _parametric_program(3)
+        params = jnp.array([0.3, 1.1, 0.7])
+        single = PureStateVectorSimulator(program, qubits=[0], evolution_dtype=jnp.complex64)
+        reference = PureStateVectorSimulator(program, qubits=[0])
+        expectation = TestStateVectorJitAndGrad._expectation
+        gradient = jax.jit(jax.grad(lambda p: expectation(single, p)))(params)
+        np.testing.assert_allclose(
+            np.asarray(gradient), np.asarray(jax.grad(lambda p: expectation(reference, p))(params)), atol=1e-5
+        )
+
+    def test_the_unitary_stays_at_the_default_precision(self):
+        sim = PureStateVectorSimulator(_parametric_program(2), qubits=[0], evolution_dtype=jnp.complex64)
+        assert sim.unitary(jnp.array([0.3, 1.1])).matrix.dtype == jnp.result_type(complex)
+
+    def test_a_real_dtype_is_refused(self):
+        with pytest.raises(ValueError, match="complex dtype"):
+            PureStateVectorSimulator(Program(H(0)), evolution_dtype=jnp.float32)
+
+
+@pytest.mark.parametrize("num_gates", [1, 2, 3, 4, 5])
+def test_the_evolution_scan_handles_any_number_of_operations(num_gates):
+    """The scan runs two operations per iteration; an odd count leaves one over."""
+    program = Program(Declare("theta", "REAL", num_gates))
+    for i in range(num_gates):
+        # Alternate qubits so neighbouring gates do not merge into one operation.
+        program += (RX, RY)[i % 2](MemoryReference("theta", i), i % 2)
+    params = jnp.linspace(0.2, 1.4, num_gates)
+    sim = PureStateVectorSimulator(program, max_subsystem_size=0)
+    assert len(sim.plan.groups) == num_gates
+    expected = np.asarray(sim.unitary(params).matrix)[:, 0]
+    np.testing.assert_allclose(np.asarray(sim.compute(params).matrix), expected, atol=1e-12)
+    rho = DensityMatrixSimulator(program, max_subsystem_size=0).compute(params)
+    np.testing.assert_allclose(np.asarray(rho.matrix), np.outer(expected, expected.conj()), atol=1e-12)
+
+
 class TestDensityMatrixJitAndGrad:
     @pytest.fixture
     def sim(self):
