@@ -11,6 +11,10 @@ A pull request that changes something a user would notice adds a bullet under
 
 ## Unreleased
 
+### Fixes
+
+- `bitstrings_to_expectations` maps `1` to `-1` correctly for unsigned bitstring arrays.
+
 ## 4.23.0 (2026-10-30)
 
 ### Changed
