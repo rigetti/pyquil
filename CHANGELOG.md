@@ -13,6 +13,12 @@ for them, not how it was implemented.
 
 ## Unreleased
 
+### Added
+
+- `PureStateVectorSimulator` takes `evolution_dtype`, as `TrajectorySimulator` does: with
+  `jnp.complex64` the state evolves in single precision and takes half the memory, while the gates
+  are still built and merged at JAX's default precision.
+
 ### Changed
 
 - The simulators' evolution scans run two operations per `lax.scan` iteration. A scan copies the
