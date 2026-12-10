@@ -96,6 +96,12 @@ from pyquil.simulation._resolver import (
 #: The state a differentiable simulator evolves.
 StateT = TypeVar("StateT", qx.StateVector, qx.DensityMatrix)
 
+#: Operations a state-evolution scan runs per iteration.  ``lax.scan`` copies its carry, the
+#: state, once per iteration: a pass over the state, which is what applying an operation should
+#: cost.  Two operations per iteration share that copy.  More gain nothing further and compile
+#: more slowly.
+_SCAN_UNROLL = 2
+
 
 # ══════════════════════════════════════════════════════════
 # Base class
@@ -612,7 +618,7 @@ class _DifferentiableSimulator(ProgramSimulator, Generic[StateT]):
             op_mat, sidx = xs
             return jax.lax.switch(sidx, branches, op_mat, state), None
 
-        state, _ = jax.lax.scan(body, state, (op_stack, self._idx_arr))
+        state, _ = jax.lax.scan(body, state, (op_stack, self._idx_arr), unroll=_SCAN_UNROLL)
         return state
 
 
@@ -1686,7 +1692,7 @@ def _run_trajectory(
     # Build-time constants stay NumPy: they are baked into the executable as literals, so there
     # is no reason to allocate a device array for them.
     xs = (op_stack, np.asarray(layout.branch_index, dtype=np.int32), np.arange(layout.n_ops, dtype=np.int32))
-    psi, sampled = jax.lax.scan(partial(_scan_body, branches, key), psi, xs)
+    psi, sampled = jax.lax.scan(partial(_scan_body, branches, key), psi, xs, unroll=_SCAN_UNROLL)
     if layout.measure_positions:
         outcomes = jnp.stack([sampled[p] // layout.divisors[p] for p in layout.measure_positions], axis=-1)
     else:

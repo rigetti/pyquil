@@ -11,6 +11,11 @@ A pull request that changes something a user would notice adds a bullet under
 
 ## Unreleased
 
+### Changed
+
+- The simulators' evolution scans run two operations per `lax.scan` iteration. A scan copies the
+  state once per iteration, so this halves that cost. Results are unchanged.
+
 ## 4.23.0 (2026-10-30)
 
 ### Changed
