@@ -14,12 +14,14 @@ A pull request that changes something a user would notice adds a bullet under
 ### Added
 
 - `LeakageSectorTrajectorySimulator` (experimental, `pyquil.simulation._simulator`): trajectories of
-  a qutrit program that carry each qutrit's leakage sector as a classical bit and the state on
+  a qutrit program that carry each qutrit's leakage sector as a classical label and the state on
   qubits, `2**n` amplitudes rather than `3**n`. Exact for incoherent leakage, seepage and
   leak-conditioned action; otherwise its `coherence` bounds the error in every outcome distribution,
-  and a program whose bound exceeds `coherence_tolerance` raises `LeakageCoherenceError`. Needs
-  quax's `leakage_sector_kraus` (rigetti-quax 0.7.13). See "Leakage sectors" in the simulation
-  architecture docs.
+  and a program whose bound exceeds `coherence_tolerance` raises `LeakageCoherenceError`. A
+  `sectors=` argument chooses each qudit's split (`quax.Sectors`), so a qutrit with coherent 1–2
+  rotations can be left whole, and registers may mix qubits and qutrits. It shares its kernel with
+  `TrajectorySimulator`, which leaves every qudit whole. Needs quax's `sector_kraus` (rigetti-quax
+  0.7.13). See "Leakage sectors" in the simulation architecture docs.
 
 ### Changed
 

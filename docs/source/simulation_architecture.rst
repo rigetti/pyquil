@@ -827,18 +827,19 @@ approximation gives a transmon, whose two transitions differ by the anharmonicit
 excitation keeps the sectors apart and adds nothing to the bound below.
 
 Each merged operation on :math:`k` qutrits is written by
-:func:`quax.leakage_sector_kraus` as blocks :math:`\mathcal{E}_{ts}`, one Kraus map
-on qubits per input sector :math:`s`, outcome and output sector :math:`t`. The Kraus
+:func:`quax.sector_kraus` as blocks :math:`\mathcal{E}_{ts}`, one Kraus map on
+qubits per input sector :math:`s`, outcome and output sector :math:`t`. The Kraus
 stack of `Trajectory`_ gains an axis of :math:`2^k` input sectors; a trajectory
 gathers the Kraus set of the sector it is in, samples one operator, and decodes
 the sampled index into the measurement outcome and the output sector, which it
-writes back to its leakage bits. Kraus counts stay structural: a unitary
+writes back to its sector labels. Kraus counts stay structural: a unitary
 block has one operator, a Kraus map its own count, and any other channel or an
-instrument :math:`4^k`. ``adapt`` therefore leaves a merged channel as a
-superoperator; as a Kraus map on the qutrits it would carry :math:`9^k`.
+instrument :math:`4^k`. ``adapt`` therefore leaves a merged channel on split
+qutrits as a superoperator; as a Kraus map on the qutrits it would carry
+:math:`9^k`.
 
 When an operation does leave coherence between sectors, dropping it is an error,
-and the simulator bounds it. :func:`quax.leakage_sector_coherence` gives, for one
+and the simulator bounds it. :func:`quax.sector_coherence` gives, for one
 operation, the largest over input sectors of the trace norm of the Choi matrix of
 the map the pinching drops. The simulator's ``coherence`` sums it over the
 operations as applied; the state carried by sector is within ``coherence`` of the
@@ -850,7 +851,8 @@ to rounding; thermal excitation through :math:`a^\dagger` gives about
 :math:`2\sqrt{2}` times its rate times the duration; a coherent 1–2 rotation gives
 about its angle. Parametric gates must be defined on
 qubits, so they leave :math:`|2\rangle` alone and the bound does not depend on
-the parameters: it is computed once, at construction.
+the parameters: it is computed once, at construction. (In general, a parametric
+gate's levels on a split qudit must lie inside one of its sectors.)
 
 The bound is a worst case in two ways. It compares states including their sector
 coherences, so it is first order in a leakage amplitude, while populations and
@@ -861,11 +863,44 @@ operation acts on. Merging never adds error, since a merged operation is pinched
 once rather than after each of its parts: ``max_subsystem_size`` changes the bound,
 but never makes the simulation less exact.
 
-``compute`` returns ``(state, leaked, outcomes)``: the state on ``qubit_dims``,
-one qubit per qutrit; each qutrit's final sector, ``(*ensemble, n_qutrits)`` with 1
-for leaked; and the measurement outcomes as from ``TrajectorySimulator``.
-``initial_state`` takes a ``(state, leaked)`` pair of the same form. ``sample``
-returns outcomes alone, as for the trajectory simulator.
+``compute`` returns ``(state, labels, outcomes)``: the state on ``carried_dims``,
+one qubit per split qutrit; the final sector of each of ``labelled_qudits``,
+``(*ensemble, len(labelled_qudits))``, with 1 for leaked; and the measurement
+outcomes as from ``TrajectorySimulator``. ``initial_state`` takes a
+``(state, labels)`` pair of the same form. ``sample`` returns outcomes alone, as
+for the trajectory simulator.
+
+Sectors per qudit
+~~~~~~~~~~~~~~~~~
+
+How each qudit is split is data, a :class:`quax.Sectors` per register qudit: a
+stack of partial isometries :math:`V_s` from the carried space onto each sector.
+``Sectors.leakage()`` is the split above; ``Sectors.trivial(d)`` leaves a qudit
+whole, carried on all :math:`d` levels with no label; ``Sectors.from_levels`` and
+``Sectors.from_matrix`` build others. By default every qutrit is split by leakage
+and any other qudit is left whole, so a register may mix qubits and qutrits, the
+qubits costing nothing extra. An operation on qudits that are all whole is
+sampled exactly as in ``TrajectorySimulator``; ``TrajectorySimulator`` is the
+case in which every qudit is whole, and the two share one kernel.
+
+Pass ``sectors`` to choose per qudit. A qutrit that a coherent 1–2 rotation acts
+on can be left whole: it is carried on three levels and keeps that coherence
+exactly, while the other qutrits stay at qubit cost and the bound counts only
+what their splitting drops.
+
+.. code-block:: python
+
+   sim = LeakageSectorTrajectorySimulator(
+       program,
+       noise_model=noise_model,
+       sectors=[qx.Sectors.trivial(3), qx.Sectors.leakage(), qx.Sectors.leakage()],
+   )
+   sim.carried_dims     # (3, 2, 2)
+   sim.labelled_qudits  # (1, 2)
+
+The split is fixed for the whole program, since the state a trajectory carries
+has one shape. Coherence that only has to survive a short stretch is better kept
+by merging: a merged operation is pinched once, after all of its parts.
 
 .. code-block:: python
 
@@ -885,9 +920,9 @@ returns outcomes alone, as for the trajectory simulator.
    sim = LeakageSectorTrajectorySimulator(p, noise_model=NoiseModel.from_channels([leaky]))
 
    sim.coherence   # ~0: incoherent leakage keeps the sectors apart
-   sim.qubit_dims  # (2,): one qubit per qutrit
-   psi, leaked, outcomes = sim.compute(key=jax.random.split(jax.random.key(0), 1000))
-   # leaked has shape (1000, 1): 1 where the trajectory ended in |2>.
+   sim.carried_dims  # (2,): one qubit per qutrit
+   psi, labels, outcomes = sim.compute(key=jax.random.split(jax.random.key(0), 1000))
+   # labels has shape (1000, 1): 1 where the trajectory ended in |2>.
 
 
 Numerical precision
@@ -942,7 +977,8 @@ Choosing a simulator
   trajectory carries every qutrit's leakage sector as a classical bit and its state on
   qubits, :math:`2^n` amplitudes rather than :math:`3^n`, so it costs about what a qubit
   simulation does. Otherwise its ``coherence`` bounds the error, and above
-  ``coherence_tolerance`` the simulator refuses. See `Leakage sectors`_.
+  ``coherence_tolerance`` the simulator refuses, unless the qutrits with coherent
+  leakage are left whole with ``sectors=``. See `Leakage sectors`_.
 
 In all cases, ``max_subsystem_size`` trades compile time against runtime: larger
 groups mean fewer, denser operator applications (faster steady-state runtime) at

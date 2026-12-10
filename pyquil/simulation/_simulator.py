@@ -71,7 +71,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, ClassVar, Generic, TypeAlias, TypeVar, cast, final
+from typing import Any, Generic, TypeAlias, TypeVar, cast, final
 
 import jax
 import jax.numpy as jnp
@@ -1108,48 +1108,23 @@ def _povm_elements(instrument: qx.QuantumInstrument) -> Array:
 # ══════════════════════════════════════════════════════════
 
 
-class TrajectorySimulator(ProgramSimulator):
-    """Monte Carlo trajectory simulator for programs with measurements and resets.
+class _SampledTrajectorySimulator(ProgramSimulator):
+    """Trajectory sampling, shared by :class:`TrajectorySimulator` and :class:`LeakageSectorTrajectorySimulator`.
 
     Keeps every ``MEASURE`` as a sampleable ``QuantumInstrument`` (the default
     :meth:`~ProgramSimulator._prepare_ops`), which the merge plan therefore pins as ``atomic``,
-    and adapts the merged circuit to the ``Unitary`` / ``KrausMap`` / ``QuantumInstrument``
-    representation its sampling kernel consumes, with
-    :meth:`~pyquil.simulation._circuit.Circuit.to_kraus_maps`.
+    compiles the sampling kernel once, at construction, from the merge plan alone, and runs it
+    batched across devices in :meth:`sample`.
 
-    ``compute`` requires a JAX PRNG key.  The number of trajectories is determined by the key
-    shape: a scalar key runs one trajectory; a batch of keys ``jax.random.split(key, n)`` runs
-    *n* trajectories as a single ``vmap`` on one device::
-
-        sim = TrajectorySimulator(program, noise_model=noise_model)
-        params = sim.linearize(memory_map)
-
-        # Single trajectory
-        psi, outcomes = sim.compute(params, jax.random.key(0))
-
-        # Batched trajectories
-        keys = jax.random.split(jax.random.key(0), 100)
-        psi_batch, outcomes_batch = sim.compute(params, keys)
-
-    ``sample`` runs trajectories in batches and discards the state vectors, returning only the
-    measurement outcomes.  It is also the multi-device entry point: each batch is spread over
-    ``devices`` with :func:`jax.pmap`, one independent kernel replica per device.
-
-    The sampling kernel is compiled once, at construction, from the merge plan alone: which
-    subsystem each merged operation acts on, which operations are measurements, and how many
-    Kraus operators each has are all properties of the program's structure, never of a
-    parameter value.  Every ``compute`` and ``sample`` call rebuilds just the Kraus stack and
-    reuses the compiled kernel.
-
-    ``compute`` is ``jax.jit``- and ``jax.vmap``-traceable, so a parameter sweep can be
-    compiled as a whole.  It is **not** differentiable: the sampled Kraus index is a discrete
-    choice, so ``jax.grad`` raises ``NotImplementedError`` at trace time rather than returning
-    a gradient that is silently zero.  Use :class:`DensityMatrixSimulator` for gradients.
+    Each register qudit is described by its :class:`quax.Sectors`.  A qudit split into more than
+    one sector is carried on its smaller carried space, and a trajectory keeps a classical
+    **sector label** for it: an operation on labelled qudits samples from the Kraus set of the
+    trajectory's input sector, written by :func:`quax.sector_kraus`, and writes back the output
+    sector the sampled operator lands in.  A qudit left whole -- one sector -- carries no label,
+    and an operation on such qudits alone is sampled exactly as in a plain trajectory.  Which
+    qudits are split is data, fixed at construction: :class:`TrajectorySimulator` leaves every
+    qudit whole, and :class:`LeakageSectorTrajectorySimulator` splits qutrits by leakage.
     """
-
-    #: Whether trajectories carry each qutrit's leakage as a classical bit (see
-    #: :class:`LeakageSectorTrajectorySimulator`).
-    _leakage_sectors: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -1160,78 +1135,48 @@ class TrajectorySimulator(ProgramSimulator):
         max_subsystem_size: int = 2,
         evolution_dtype: Any | None = None,
         devices: Sequence[Any] | None = None,
+        sectors: Sequence[qx.Sectors] | None = None,
     ) -> None:
-        """Prepare a trajectory simulator.
+        """Prepare the sampling kernel.
 
-        :param program: Any Quil program, including measurements and resets.
-        :param qubits: Register order; see :meth:`ProgramSimulator.__init__`.
-        :param noise_model: Optional noise model. Instructions with no channel are ideal.
-        :param max_subsystem_size: Compressor merge budget. Measurements are never merged,
-            whatever the budget. It does not change the simulated channel or the outcome
-            distribution, but it does change *which unravelling* the trajectories sample; see
-            the architecture guide.
-        :param evolution_dtype: Complex dtype the sampling kernel evolves in, e.g.
-            ``jnp.complex64``. Preprocessing -- resolution, merging and the Choi
-            eigendecomposition -- always runs at JAX's default precision, which must be 64-bit;
-            only the Kraus stack and the state vector are cast. ``None`` (the default) keeps
-            the JAX default throughout.
-        :param devices: Devices :meth:`sample` runs data-parallel across, one independent
-            replica each. Defaults to ``jax.devices()``.
-        :raises ValueError: If ``evolution_dtype`` is not a complex dtype.
+        :param sectors: Each register qudit's sectors, in register order; :meth:`_default_sectors`
+            when omitted.  The other parameters are as for :class:`TrajectorySimulator`.
+        :raises ValueError: If ``evolution_dtype`` is not complex, or *sectors* do not fit the
+            register.
         """
         super().__init__(program, qubits, noise_model=noise_model, max_subsystem_size=max_subsystem_size)
         self.evolution_dtype = _complex_dtype(evolution_dtype)
         self._devices = tuple(devices) if devices is not None else tuple(jax.devices())
-        self._layout = _KrausStackLayout.from_plan(
-            self.plan, self._resolution.ops, self.dims, leakage_sectors=self._leakage_sectors
-        )
+        given = self._default_sectors(self.dims) if sectors is None else tuple(sectors)
+        self._sectors = _check_sectors(given, self.dims)
+        self._layout = _KrausStackLayout.from_plan(self.plan, self._resolution.ops, self._sectors)
         self._kernel = _build_trajectory_kernel(self._layout)
         self._batched_kernels: dict[int, Callable[[Array, Array], Array]] = {}
 
+    def _default_sectors(self, dims: tuple[int, ...]) -> tuple[qx.Sectors, ...]:
+        """Give the sectors used when none are given: every qudit left whole."""
+        return tuple(qx.Sectors.trivial(d) for d in dims)
+
+    @final
     def adapt(self, compressed: Circuit) -> Circuit:
         """Convert a merged circuit to the representation the trajectory kernel samples from.
 
-        Dense superoperators become ``KrausMap`` operators; unitaries, Kraus maps and
-        instruments pass through.  See
-        :meth:`~pyquil.simulation._circuit.Circuit.to_kraus_maps`.
+        Dense superoperators on unlabelled qudits become ``KrausMap`` operators; unitaries, Kraus
+        maps and instruments pass through.  See
+        :meth:`~pyquil.simulation._circuit.Circuit.to_kraus_maps`.  An operation on a labelled
+        qudit passes through too: :func:`quax.sector_kraus` decomposes it block by block, with the
+        square of the *carried* dimension in operators per block, where a Kraus map on the register
+        would carry the square of the register's.
         """
-        return compressed.to_kraus_maps()
-
-    def compute(  # type: ignore[override]
-        self,
-        params: Array | None = None,
-        key: Array | None = None,
-        initial_state: qx.StateVector | None = None,
-    ) -> tuple[qx.StateVector, Array]:
-        """Run trajectory simulation.
-
-        :param params: Flat parameter vector from :meth:`linearize`.  Omit (or
-            pass ``None``) for a parameter-free program.
-        :param key: JAX PRNG key (required).  Scalar key → single trajectory.
-            Batch of keys (from ``jax.random.split``) → batched trajectories.
-        :param initial_state: Pure state to start the trajectory from, on this simulator's
-            ``dims``; omit to start from the all-zero register.  A trajectory carries a *pure*
-            state, so a ``DensityMatrix`` is rejected.  The prefix/tail split this enables pays
-            off mainly on the density-matrix path (see the architecture guide); a trajectory
-            run has to run its trajectories either way.
-        :return: Tuple of ``(state_vector, measurement_outcomes)``.  Outcome columns follow the
-            ``MEASURE`` instructions in program order.  The state is at
-            :attr:`evolution_dtype`.
-        :raises ValueError: If ``key`` is omitted.
-        """
-        # ``key`` is required, but the abstract ``ProgramSimulator.compute`` takes only
-        # ``params`` and ``**kwargs``, so typing it optional is what keeps this a signature
-        # override mypy accepts.  Do not "fix" it to a required positional argument.
-        psi, _, outcomes = self._trajectories(params, key, initial_state, None)
-        return psi, outcomes
+        return compressed.to_kraus_maps(where=self._layout.unlabelled)
 
     @final
     def _trajectories(
-        self, params: Array | None, key: Array | None, state: qx.StateVector | None, leaked: Array | None
+        self, params: Array | None, key: Array | None, state: qx.StateVector | None, labels: Array | None
     ) -> tuple[qx.StateVector, Array, Array]:
-        """Run the kernel from *state* and *leaked*, or from the all-zero register with nothing leaked.
+        """Run the kernel from *state* and *labels*, or from the all-zero state in every qudit's first sector.
 
-        A start state or leakage record without an ensemble axis is shared by every trajectory.
+        A start state or label record without an ensemble axis is shared by every trajectory.
 
         :raises ValueError: If ``key`` is omitted.
         """
@@ -1239,10 +1184,9 @@ class TrajectorySimulator(ProgramSimulator):
             raise ValueError(f"{type(self).__name__}.compute requires a JAX PRNG key.")
         ensemble_size = () if key.ndim == 0 else (key.shape[0],)
         psi = self._zero_state(ensemble_size) if state is None else self._start_state(state, ensemble_size)
-        width = self._layout.leaked_width
-        leaked = jnp.zeros((), jnp.int32) if leaked is None else jnp.asarray(leaked, jnp.int32)
-        leaked = jnp.broadcast_to(leaked, (*psi.ensemble_size, width))
-        return self._kernel(self._op_stack(params), psi, leaked, key)
+        labels = jnp.zeros((), jnp.int32) if labels is None else jnp.asarray(labels, jnp.int32)
+        labels = jnp.broadcast_to(labels, (*psi.ensemble_size, self._layout.label_width))
+        return self._kernel(self._op_stack(params), psi, labels, key)
 
     @final
     def _start_state(self, state: qx.StateVector, ensemble_size: tuple[int, ...]) -> qx.StateVector:
@@ -1320,6 +1264,135 @@ class TrajectorySimulator(ProgramSimulator):
         if not batches:
             return jnp.empty((0, len(self._layout.measure_positions)), dtype=jnp.int32)
         return batches[0] if len(batches) == 1 else jnp.concatenate(batches, axis=0)
+
+
+def _check_sectors(sectors: tuple[qx.Sectors, ...], dims: tuple[int, ...]) -> tuple[qx.Sectors, ...]:
+    """Check that *sectors* describe the register: one per qudit, of its dimension.
+
+    :raises TypeError: If an entry is not a :class:`quax.Sectors`.
+    :raises ValueError: If the count or a dimension does not match, or a qudit left whole is
+        carried at another dimension than its own.
+    """
+    if len(sectors) != len(dims):
+        raise ValueError(f"sectors has {len(sectors)} entries, but the register has {len(dims)} qudits.")
+    for q, (qudit, d) in enumerate(zip(sectors, dims, strict=True)):
+        if not isinstance(qudit, qx.Sectors):
+            raise TypeError(f"sectors[{q}] must be a quax.Sectors, not a {type(qudit).__name__}.")
+        if qudit.dim != d:
+            raise ValueError(
+                f"sectors[{q}] describes a qudit of dimension {qudit.dim}, but qudit {q} has dimension {d}."
+            )
+        if qudit.num_sectors == 1 and qudit.carried_dim != d:
+            raise ValueError(
+                f"sectors[{q}] is a single sector carried at dimension {qudit.carried_dim}; a qudit left whole "
+                f"is carried at its own dimension, {d}."
+            )
+    return sectors
+
+
+class TrajectorySimulator(_SampledTrajectorySimulator):
+    """Monte Carlo trajectory simulator for programs with measurements and resets.
+
+    Keeps every ``MEASURE`` as a sampleable ``QuantumInstrument`` (the default
+    :meth:`~ProgramSimulator._prepare_ops`), which the merge plan therefore pins as ``atomic``,
+    and adapts the merged circuit to the ``Unitary`` / ``KrausMap`` / ``QuantumInstrument``
+    representation its sampling kernel consumes, with
+    :meth:`~pyquil.simulation._circuit.Circuit.to_kraus_maps`.
+
+    ``compute`` requires a JAX PRNG key.  The number of trajectories is determined by the key
+    shape: a scalar key runs one trajectory; a batch of keys ``jax.random.split(key, n)`` runs
+    *n* trajectories as a single ``vmap`` on one device::
+
+        sim = TrajectorySimulator(program, noise_model=noise_model)
+        params = sim.linearize(memory_map)
+
+        # Single trajectory
+        psi, outcomes = sim.compute(params, jax.random.key(0))
+
+        # Batched trajectories
+        keys = jax.random.split(jax.random.key(0), 100)
+        psi_batch, outcomes_batch = sim.compute(params, keys)
+
+    ``sample`` runs trajectories in batches and discards the state vectors, returning only the
+    measurement outcomes.  It is also the multi-device entry point: each batch is spread over
+    ``devices`` with :func:`jax.pmap`, one independent kernel replica per device.
+
+    The sampling kernel is compiled once, at construction, from the merge plan alone: which
+    subsystem each merged operation acts on, which operations are measurements, and how many
+    Kraus operators each has are all properties of the program's structure, never of a
+    parameter value.  Every ``compute`` and ``sample`` call rebuilds just the Kraus stack and
+    reuses the compiled kernel.
+
+    ``compute`` is ``jax.jit``- and ``jax.vmap``-traceable, so a parameter sweep can be
+    compiled as a whole.  It is **not** differentiable: the sampled Kraus index is a discrete
+    choice, so ``jax.grad`` raises ``NotImplementedError`` at trace time rather than returning
+    a gradient that is silently zero.  Use :class:`DensityMatrixSimulator` for gradients.
+    """
+
+    def __init__(
+        self,
+        program: Program,
+        qubits: Sequence[int] | None = None,
+        *,
+        noise_model: NoiseModelLike | None = None,
+        max_subsystem_size: int = 2,
+        evolution_dtype: Any | None = None,
+        devices: Sequence[Any] | None = None,
+    ) -> None:
+        """Prepare a trajectory simulator.
+
+        :param program: Any Quil program, including measurements and resets.
+        :param qubits: Register order; see :meth:`ProgramSimulator.__init__`.
+        :param noise_model: Optional noise model. Instructions with no channel are ideal.
+        :param max_subsystem_size: Compressor merge budget. Measurements are never merged,
+            whatever the budget. It does not change the simulated channel or the outcome
+            distribution, but it does change *which unravelling* the trajectories sample; see
+            the architecture guide.
+        :param evolution_dtype: Complex dtype the sampling kernel evolves in, e.g.
+            ``jnp.complex64``. Preprocessing -- resolution, merging and the Choi
+            eigendecomposition -- always runs at JAX's default precision, which must be 64-bit;
+            only the Kraus stack and the state vector are cast. ``None`` (the default) keeps
+            the JAX default throughout.
+        :param devices: Devices :meth:`sample` runs data-parallel across, one independent
+            replica each. Defaults to ``jax.devices()``.
+        :raises ValueError: If ``evolution_dtype`` is not a complex dtype.
+        """
+        super().__init__(
+            program,
+            qubits,
+            noise_model=noise_model,
+            max_subsystem_size=max_subsystem_size,
+            evolution_dtype=evolution_dtype,
+            devices=devices,
+        )
+
+    def compute(  # type: ignore[override]
+        self,
+        params: Array | None = None,
+        key: Array | None = None,
+        initial_state: qx.StateVector | None = None,
+    ) -> tuple[qx.StateVector, Array]:
+        """Run trajectory simulation.
+
+        :param params: Flat parameter vector from :meth:`linearize`.  Omit (or
+            pass ``None``) for a parameter-free program.
+        :param key: JAX PRNG key (required).  Scalar key → single trajectory.
+            Batch of keys (from ``jax.random.split``) → batched trajectories.
+        :param initial_state: Pure state to start the trajectory from, on this simulator's
+            ``dims``; omit to start from the all-zero register.  A trajectory carries a *pure*
+            state, so a ``DensityMatrix`` is rejected.  The prefix/tail split this enables pays
+            off mainly on the density-matrix path (see the architecture guide); a trajectory
+            run has to run its trajectories either way.
+        :return: Tuple of ``(state_vector, measurement_outcomes)``.  Outcome columns follow the
+            ``MEASURE`` instructions in program order.  The state is at
+            :attr:`evolution_dtype`.
+        :raises ValueError: If ``key`` is omitted.
+        """
+        # ``key`` is required, but the abstract ``ProgramSimulator.compute`` takes only
+        # ``params`` and ``**kwargs``, so typing it optional is what keeps this a signature
+        # override mypy accepts.  Do not "fix" it to a required positional argument.
+        psi, _, outcomes = self._trajectories(params, key, initial_state, None)
+        return psi, outcomes
 
 
 # ══════════════════════════════════════════════════════════
@@ -1434,10 +1507,10 @@ def _promote_to_register(op: CircuitOp, subsystem: tuple[int, ...], dims: tuple[
 #: An operation sequence the trajectory kernel accepts: a circuit, or bare placements.
 _Operations: TypeAlias = Circuit | Sequence[Placement]
 
-#: A ``run(op_stack, psi, leaked, key) -> (psi, leaked, outcomes)`` trajectory kernel.
+#: A ``run(op_stack, psi, labels, key) -> (psi, labels, outcomes)`` trajectory kernel.
 _TrajectoryRun: TypeAlias = Callable[[Array, qx.StateVector, Array, Array], tuple[qx.StateVector, Array, Array]]
 
-#: A ``branch(op_mat, block_size, psi, leaked, key) -> (psi, leaked, sampled_index)`` switch branch.
+#: A ``branch(op_mat, block_size, psi, labels, key) -> (psi, labels, sampled_index)`` switch branch.
 _KrausBranch: TypeAlias = Callable[[Array, Array, qx.StateVector, Array, Array], tuple[qx.StateVector, Array, Array]]
 
 
@@ -1479,17 +1552,18 @@ def _kraus_count(members: Sequence[ExpandedOp], base_dim: int) -> tuple[int, int
     return base_dim**2, 1, False
 
 
-def _sector_kraus_count(members: Sequence[ExpandedOp], k: int) -> tuple[int, int, bool]:
-    """Derive a merged group's leakage-sector Kraus count from its members' *types* alone.
+def _sector_kraus_count(members: Sequence[ExpandedOp], n_sectors: int, carried_dim: int) -> tuple[int, int, bool]:
+    """Derive a merged group's Kraus count per input sector, on labelled qudits, from its members' *types* alone.
 
-    :func:`quax.leakage_sector_kraus` writes each block of the operation, from one input sector to
-    one output sector for one outcome, with ``m`` Kraus operators: one for a unitary, the map's own
-    count for a Kraus map, and ``4**k`` for any other channel or an instrument.  Each input sector
-    then has ``n_outcomes * 2**k * m`` operators.  As in :func:`_kraus_count`, every one of these
-    is fixed by the program's structure.
+    :func:`quax.sector_kraus` writes each block of the operation, from one input sector to one
+    output sector for one outcome, with ``m`` Kraus operators: one for a unitary, the map's own
+    count for a Kraus map, and ``carried_dim**2`` for any other channel or an instrument.  Each
+    input sector then has ``n_outcomes * n_sectors * m`` operators.  As in :func:`_kraus_count`,
+    every one of these is fixed by the program's structure.
 
     :param members: The expanded operations the group fuses, in application order.
-    :param k: The number of qutrits the group acts on.
+    :param n_sectors: The number of sectors of the group's subsystem.
+    :param carried_dim: The total carried dimension of the group's subsystem.
     :return: ``(kraus_count, block_size, is_measurement)``: operators per input sector, and ``m``.
     """
     is_measure = len(members) == 1 and isinstance(members[0], qx.QuantumInstrument)
@@ -1498,19 +1572,19 @@ def _sector_kraus_count(members: Sequence[ExpandedOp], k: int) -> tuple[int, int
     elif len(members) == 1 and isinstance(members[0], qx.KrausMap):
         block_size, n_outcomes = members[0].matrix.shape[-3], 1
     else:
-        block_size = 4**k
+        block_size = carried_dim**2
         n_outcomes = cast(qx.QuantumInstrument, members[0]).num_outcomes if is_measure else 1
-    return n_outcomes * 2**k * block_size, block_size, is_measure
+    return n_outcomes * n_sectors * block_size, block_size, is_measure
 
 
-def _leakage_sector_matrix(op: CircuitOp) -> Array:
-    """Write an operation on qutrits as Kraus matrices on qubits per leakage sector, ``(2**k, count, 2**k, 2**k)``.
+def _sector_matrix(op: CircuitOp, sectors: Sequence[qx.Sectors]) -> Array:
+    """Write an operation as Kraus matrices on its carried space per input sector, ``(n_in, count, d, d)``.
 
-    For each input sector, the operators of every block in (outcome, output sector, operator)
-    order, so a sampled index ``i`` decodes to outcome ``i // (2**k * m)`` and output sector
-    ``(i // m) % 2**k``, ``m`` being the block size.
+    For each input sector, the operators of every block of :func:`quax.sector_kraus` in (outcome,
+    output sector, operator) order, so a sampled index ``i`` decodes to outcome
+    ``i // (n_out * m)`` and output sector ``(i // m) % n_out``, ``m`` being the block size.
     """
-    blocks: Array = qx.leakage_sector_kraus(op).matrix
+    blocks: Array = qx.sector_kraus(op, sectors).matrix
     return blocks.reshape(blocks.shape[0], -1, *blocks.shape[-2:])
 
 
@@ -1519,32 +1593,35 @@ class _KrausStackLayout:
     """The structural, parameter-independent shape of a trajectory operation sequence.
 
     Every operation is expressed as zero-padded Kraus matrices so the scan can index a single
-    homogeneous ``(n_ops, sectors, max_k, d_max, d_max)`` stack (operators live on different
-    subsystems with different Kraus counts, and there is no ragged stacking).  Zero-padded Kraus
-    operators carry zero Born probability and are never sampled; each branch re-slices
-    ``[:k_base, :db, :db]`` back to its own budget before rebuilding a ``KrausMap``.
+    homogeneous ``(n_ops, sectors_per_row, max_k, d_max, d_max)`` stack (operators live on
+    different subsystems with different Kraus counts, and there is no ragged stacking).
+    Zero-padded Kraus operators carry zero Born probability and are never sampled; each branch
+    re-slices ``[:k_base, :db, :db]`` back to its own budget before rebuilding a ``KrausMap``.
 
-    A plain trajectory has one sector.  Carrying leakage sectors, a trajectory also carries each
-    qutrit's leakage as a classical bit, and an operation on ``k`` qutrits has one Kraus set per
-    input sector, ``2**k`` of them (see :class:`LeakageSectorTrajectorySimulator`).
+    Each register qudit has its :class:`quax.Sectors`.  A trajectory keeps a sector label for
+    every qudit split into more than one (see :class:`_SampledTrajectorySimulator`), and an
+    operation on a subsystem of ``n`` sectors has one Kraus set per input sector.  An operation on
+    unlabelled qudits alone has a single one, the plain Kraus decomposition.
 
     The layout is what the compiled kernel closes over.  :meth:`stack` produces the matching
     stack for one concrete operation sequence, and is the only per-parameter work.
 
-    :param dims: Dimensions of the state the kernel evolves: the register, or one qubit per
-        qutrit when carrying leakage sectors.
+    :param dims: Dimensions of the state the kernel evolves: each qudit's carried dimension.
+    :param register_dims: Dimensions of the register the operations act on.
+    :param sectors: Each register qudit's sectors.
     :param subsystems: The subsystem each operation acts on, in application order.
     :param bases: The distinct subsystems, in first-seen order (one switch branch each).
     :param branch_index: For each operation, its index into ``bases``.
     :param base_max_k: Kraus operators each base needs, one entry per entry of ``bases``.
-    :param block_sizes: Per-operation Kraus operators per block: per outcome, and with leakage
-        sectors per output sector too.  A measurement outcome is ``index // (out_sectors * block)``.
+    :param block_sizes: Per-operation Kraus operators per block: per outcome and output sector.
+        A measurement outcome is ``index // (n_out_sectors * block)``.
     :param measure_positions: Indices of the measurement operations, in outcome-column order.
     :param d_max: Matrix dimension per stack row.
-    :param leakage_sectors: Whether trajectories carry each qutrit's leakage as a classical bit.
     """
 
     dims: tuple[int, ...]
+    register_dims: tuple[int, ...]
+    sectors: tuple[qx.Sectors, ...] = field(compare=False, repr=False)
     subsystems: tuple[tuple[int, ...], ...]
     bases: tuple[tuple[int, ...], ...]
     branch_index: tuple[int, ...]
@@ -1552,7 +1629,6 @@ class _KrausStackLayout:
     block_sizes: tuple[int, ...]
     measure_positions: tuple[int, ...]
     d_max: int
-    leakage_sectors: bool = False
 
     @property
     def n_ops(self) -> int:
@@ -1564,25 +1640,44 @@ class _KrausStackLayout:
         return max(self.base_max_k, default=1)
 
     @property
-    def sectors(self) -> int:
-        """Input sectors per stack row: ``2**k`` for the widest base with leakage sectors, else one."""
-        return 2 ** max((len(base) for base in self.bases), default=0) if self.leakage_sectors else 1
+    def radix(self) -> tuple[int, ...]:
+        """The number of sectors of each register qudit."""
+        return tuple(qudit.num_sectors for qudit in self.sectors)
 
     @property
-    def leaked_width(self) -> int:
-        """Classical leakage bits a trajectory carries: one per qutrit with leakage sectors."""
-        return len(self.dims) if self.leakage_sectors else 0
+    def labelled_qudits(self) -> tuple[int, ...]:
+        """The register qudits a trajectory keeps a sector label for, in label-column order."""
+        return tuple(q for q, n in enumerate(self.radix) if n > 1)
 
     @property
-    def register_dims(self) -> tuple[int, ...]:
-        """Dimensions of the register the operations act on: qutrits with leakage sectors."""
-        return (3,) * len(self.dims) if self.leakage_sectors else self.dims
+    def label_width(self) -> int:
+        """Sector labels a trajectory carries: one per labelled qudit."""
+        return len(self.labelled_qudits)
+
+    def n_sectors(self, subsystem: tuple[int, ...]) -> int:
+        """Count the sectors of *subsystem*: the product of its qudits'."""
+        return math.prod(self.radix[q] for q in subsystem)
+
+    def unlabelled(self, subsystem: tuple[int, ...]) -> bool:
+        """Whether *subsystem* has no labelled qudit, so an operation on it is a plain Kraus map."""
+        return self.n_sectors(subsystem) == 1
+
+    def labels_of(self, subsystem: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Give the label columns of *subsystem*'s labelled qudits, in its order, and their sector counts."""
+        column = {q: i for i, q in enumerate(self.labelled_qudits)}
+        labelled = [q for q in subsystem if q in column]
+        return tuple(column[q] for q in labelled), tuple(self.radix[q] for q in labelled)
+
+    @property
+    def sectors_per_row(self) -> int:
+        """Input sectors per stack row: the most of any base, one when no qudit is labelled."""
+        return max((self.n_sectors(base) for base in self.bases), default=1)
 
     @property
     def outcome_divisors(self) -> tuple[int, ...]:
         """Per operation, what a sampled index is divided by to give its measurement outcome."""
         return tuple(
-            (2 ** len(subsystem) if self.leakage_sectors else 1) * block
+            self.n_sectors(subsystem) * block
             for subsystem, block in zip(self.subsystems, self.block_sizes, strict=True)
         )
 
@@ -1591,9 +1686,7 @@ class _KrausStackLayout:
         cls,
         plan: MergePlan,
         ops: Sequence[ExpandedOp],
-        dims: tuple[int, ...],
-        *,
-        leakage_sectors: bool = False,
+        sectors: Sequence[qx.Sectors],
     ) -> _KrausStackLayout:
         """Derive the layout from the merge plan, without resolving any parameter.
 
@@ -1604,21 +1697,24 @@ class _KrausStackLayout:
 
         :param plan: The merge plan; supplies the groups, bases and branch indices directly.
         :param ops: The expanded operations, in program order, indexed by the plan's groups.
-        :param dims: Per-qudit register dimensions.
-        :param leakage_sectors: Lay out a qutrit register carried by leakage sector.
+        :param sectors: Each register qudit's sectors.
         """
-        dims = tuple(dims)
-        evolved = (2,) * len(dims) if leakage_sectors else dims
+        sectors = tuple(sectors)
+        register = tuple(qudit.dim for qudit in sectors)
+        carried = tuple(qudit.carried_dim for qudit in sectors)
         base_of = {base: i for i, base in enumerate(plan.bases)}
         base_max_k = [1] * len(plan.bases)
         block_sizes: list[int] = []
         measure_positions: list[int] = []
         for position, (nodes, subsystem) in enumerate(plan.groups):
             members = [ops[node] for node in nodes]
-            if leakage_sectors:
-                count, block, is_measure = _sector_kraus_count(members, len(subsystem))
+            n_sectors = math.prod(sectors[q].num_sectors for q in subsystem)
+            if n_sectors == 1:
+                count, block, is_measure = _kraus_count(members, math.prod(register[q] for q in subsystem))
             else:
-                count, block, is_measure = _kraus_count(members, math.prod(dims[q] for q in subsystem))
+                count, block, is_measure = _sector_kraus_count(
+                    members, n_sectors, math.prod(carried[q] for q in subsystem)
+                )
             index = base_of[subsystem]
             base_max_k[index] = max(base_max_k[index], count)
             block_sizes.append(block)
@@ -1629,15 +1725,16 @@ class _KrausStackLayout:
         # each position is ordered by the program index its group carries.
         measure_positions.sort(key=lambda position: plan.groups[position][0][0])
         return cls(
-            dims=evolved,
+            dims=carried,
+            register_dims=register,
+            sectors=sectors,
             subsystems=tuple(subsystem for _, subsystem in plan.groups),
             bases=plan.bases,
             branch_index=plan.op_index,
             base_max_k=tuple(base_max_k),
             block_sizes=tuple(block_sizes),
             measure_positions=tuple(measure_positions),
-            d_max=max((math.prod(evolved[q] for q in base) for base in plan.bases), default=1),
-            leakage_sectors=leakage_sectors,
+            d_max=max((math.prod(carried[q] for q in base) for base in plan.bases), default=1),
         )
 
     @classmethod
@@ -1647,11 +1744,11 @@ class _KrausStackLayout:
         dims: tuple[int, ...],
         program_index: Sequence[int] | None = None,
     ) -> _KrausStackLayout:
-        """Read the layout off one concrete operation sequence, by measuring its matrices.
+        """Read the layout of a plain trajectory off one concrete operation sequence, by measuring its matrices.
 
         :meth:`from_plan` is what the simulators use; this is for callers holding bare
         placements rather than a plan, and it is the oracle the structural derivation is tested
-        against -- the two must agree on any circuit a plan produced.
+        against -- the two must agree on any circuit a plan produced.  Every qudit is left whole.
 
         :param operations: The operations, in application order.
         :param dims: Per-qudit register dimensions.
@@ -1690,6 +1787,8 @@ class _KrausStackLayout:
             measure_positions.sort(key=lambda position: program_index[position])
         return cls(
             dims=dims,
+            register_dims=dims,
+            sectors=tuple(qx.Sectors.trivial(d) for d in dims),
             subsystems=tuple(subsystems),
             bases=tuple(bases),
             branch_index=tuple(branch_index),
@@ -1700,7 +1799,7 @@ class _KrausStackLayout:
         )
 
     def stack(self, operations: _Operations) -> Array:
-        """Build the ``(n_ops, sectors, max_k, d_max, d_max)`` Kraus stack for one operation sequence.
+        """Build the ``(n_ops, sectors_per_row, max_k, d_max, d_max)`` Kraus stack for one operation sequence.
 
         :raises ValueError: If *operations* does not fit this layout, which means it was not
             produced from the same program.
@@ -1709,17 +1808,21 @@ class _KrausStackLayout:
             raise ValueError(f"Layout covers {self.n_ops} operation(s) but {len(operations)} were given.")
         mats: list[Array] = []
         for i, (op, subsystem) in enumerate(operations):
-            if tuple(subsystem) != self.subsystems[i]:
-                raise ValueError(f"Operation {i} acts on {tuple(subsystem)}; the layout expects {self.subsystems[i]}.")
-            promoted = _promote_to_register(op, self.subsystems[i], self.register_dims)
-            mat = _leakage_sector_matrix(promoted) if self.leakage_sectors else _op_to_kraus_matrix(promoted)[0][None]
+            subsystem = tuple(subsystem)
+            if subsystem != self.subsystems[i]:
+                raise ValueError(f"Operation {i} acts on {subsystem}; the layout expects {self.subsystems[i]}.")
+            promoted = _promote_to_register(op, subsystem, self.register_dims)
+            if self.unlabelled(subsystem):
+                mat = _op_to_kraus_matrix(promoted)[0][None]
+            else:
+                mat = _sector_matrix(promoted, [self.sectors[q] for q in subsystem])
             budget = self.base_max_k[self.branch_index[i]]
             if mat.shape[1] > budget or mat.shape[-1] > self.d_max:
                 raise ValueError(
                     f"Operation {i} has {mat.shape[1]} Kraus operator(s) of dimension {mat.shape[-1]}, "
                     f"but the layout allows {budget} of dimension {self.d_max}."
                 )
-            mats.append(_pad_matrix(mat, self.sectors, self.max_k, self.d_max))
+            mats.append(_pad_matrix(mat, self.sectors_per_row, self.max_k, self.d_max))
         return jnp.stack(mats, axis=0)
 
 
@@ -1727,42 +1830,41 @@ def _kraus_branch(
     base: tuple[int, ...],
     base_dims: tuple[int, ...],
     base_max_k: int,
-    leakage_sectors: bool,
+    label_columns: tuple[int, ...],
+    radix: tuple[int, ...],
     op_mat: Array,
     block_size: Array,
     psi: qx.StateVector,
-    leaked: Array,
+    labels: Array,
     key: Array,
 ) -> tuple[qx.StateVector, Array, Array]:
     """Apply one padded stack row to *psi* as a Kraus map on *base*; return the sampled index too.
 
     The scanned stack has to be homogeneous, but a branch need only look at its own base's
-    budget: slicing the Kraus axis here keeps a one-qubit gate from being applied as if it were
-    the widest merged channel in the circuit.  ``sample_kraus_map_trajectory`` rather than
+    ``base_max_k`` Kraus operators and ``prod(base_dims)`` block -- the rest is zero padding
+    that would only cost work.  It calls ``sample_kraus_map_trajectory`` rather than
     ``targeted_apply_kraus_map_trajectory`` because the kernel needs the sampled index to
     decode measurement outcomes.
 
-    With leakage sectors each trajectory samples from the Kraus set of its own input sector,
-    read off *leaked*, and the sampled operator's output sector is written back to it.
+    When *base* has labelled qudits (their columns in *labels*, and their sector counts in
+    *radix*), each trajectory samples from the Kraus set of its own input sector, the labels read
+    in mixed radix with the first the most significant digit, and the sampled operator's output
+    sector is written back.  Otherwise the row has a single Kraus set and the labels are untouched.
 
-    The first four arguments are layout facts, bound with :func:`functools.partial` by
+    The first five arguments are layout facts, bound with :func:`functools.partial` by
     :func:`_build_trajectory_kernel`; the rest are traced.
     """
     db = math.prod(base_dims)
-    k = len(base)
-    place_values = 2 ** np.arange(k - 1, -1, -1, dtype=np.int32)  # qutrit 0 is the high bit
-    if leakage_sectors:
-        sector = leaked[..., list(base)] @ place_values
-        matrix = op_mat[sector, :base_max_k, :db, :db]
-    else:
-        matrix = op_mat[0, :base_max_k, :db, :db]
-    kraus_map = qx.KrausMap.from_matrix(matrix, (base_dims, base_dims))
+    place_values = np.array([math.prod(radix[j + 1 :]) for j in range(len(radix))], dtype=np.int32)
+    columns = list(label_columns)
+    sector = labels[..., columns] @ place_values if columns else 0
+    kraus_map = qx.KrausMap.from_matrix(op_mat[sector, :base_max_k, :db, :db], (base_dims, base_dims))
     psi, index = qx.sample_kraus_map_trajectory(kraus_map, psi, key, base)
     index = index.astype(jnp.int32)
-    if leakage_sectors:
-        out_sector = (index // block_size) % 2**k
-        leaked = leaked.at[..., list(base)].set((out_sector[..., None] // place_values) % 2)
-    return psi, leaked, index
+    if columns:
+        out_sector = (index // block_size) % math.prod(radix)
+        labels = labels.at[..., columns].set((out_sector[..., None] // place_values) % np.asarray(radix, np.int32))
+    return psi, labels, index
 
 
 def _fold_keys(keys: Array, i: Array) -> Array:
@@ -1783,9 +1885,9 @@ def _scan_body(
     *branches* is bound by the builder and *keys* by :func:`_run_trajectory` from its own trace.
     """
     op_mat, block_size, branch_index, i = xs
-    psi, leaked = carry
-    psi, leaked, sampled = jax.lax.switch(branch_index, branches, op_mat, block_size, psi, leaked, _fold_keys(keys, i))
-    return (psi, leaked), sampled
+    psi, labels = carry
+    psi, labels, sampled = jax.lax.switch(branch_index, branches, op_mat, block_size, psi, labels, _fold_keys(keys, i))
+    return (psi, labels), sampled
 
 
 def _run_trajectory(
@@ -1793,12 +1895,12 @@ def _run_trajectory(
     branches: Sequence[_KrausBranch],
     op_stack: Array,
     psi: qx.StateVector,
-    leaked: Array,
+    labels: Array,
     key: Array,
 ) -> tuple[qx.StateVector, Array, Array]:
     """Run the trajectory kernel body; :func:`_build_trajectory_kernel` states the contract.
 
-    *layout* and *branches* are bound by the builder; ``op_stack``, ``psi``, ``leaked`` and
+    *layout* and *branches* are bound by the builder; ``op_stack``, ``psi``, ``labels`` and
     ``key`` are traced arguments.
     """
     ensemble_size = psi.ensemble_size
@@ -1812,18 +1914,18 @@ def _run_trajectory(
         np.asarray(layout.branch_index, dtype=np.int32),
         np.arange(layout.n_ops, dtype=np.int32),
     )
-    (psi, leaked), sampled = jax.lax.scan(partial(_scan_body, branches, key), (psi, leaked), xs)
+    (psi, labels), sampled = jax.lax.scan(partial(_scan_body, branches, key), (psi, labels), xs)
     divisors = layout.outcome_divisors
     if layout.measure_positions:
         outcomes = jnp.stack([sampled[p] // divisors[p] for p in layout.measure_positions], axis=-1)
     else:
         outcomes = jnp.empty((*ensemble_size, 0), dtype=jnp.int32)
-    return psi, leaked, outcomes
+    return psi, labels, outcomes
 
 
-def _run_empty(op_stack: Array, psi: qx.StateVector, leaked: Array, key: Array) -> tuple[qx.StateVector, Array, Array]:
+def _run_empty(op_stack: Array, psi: qx.StateVector, labels: Array, key: Array) -> tuple[qx.StateVector, Array, Array]:
     """Pass the state through unchanged: the kernel for a program with no operations."""
-    return psi, leaked, jnp.empty((*psi.ensemble_size, 0), dtype=jnp.int32)
+    return psi, labels, jnp.empty((*psi.ensemble_size, 0), dtype=jnp.int32)
 
 
 def _reject_differentiation(primals: tuple[Any, ...], tangents: tuple[Any, ...]) -> tuple[Any, Any]:
@@ -1837,7 +1939,7 @@ def _reject_differentiation(primals: tuple[Any, ...], tangents: tuple[Any, ...])
 def _build_trajectory_kernel(layout: _KrausStackLayout) -> _TrajectoryRun:
     """Build the jitted trajectory kernel for a layout.
 
-    The returned ``run(op_stack, psi, leaked, key)`` scans the padded Kraus stack with a
+    The returned ``run(op_stack, psi, labels, key)`` scans the padded Kraus stack with a
     :func:`jax.lax.switch` per operation dispatching on its base subsystem.  Because the stack
     is an *argument*, one compilation serves every parameter value (and every batch) with the
     same ``psi``/``key`` shapes.
@@ -1859,15 +1961,15 @@ def _build_trajectory_kernel(layout: _KrausStackLayout) -> _TrajectoryRun:
     The kernel carries a ``custom_jvp`` rule that raises, so ``jax.grad`` fails at trace time
     instead of returning a gradient that is silently zero.
 
-    :return: ``run(op_stack, psi, leaked, key) -> (final_state_vector, leaked, measurement_outcomes)``
-        where ``leaked`` is ``(*ensemble, layout.leaked_width)`` and ``measurement_outcomes`` is
+    :return: ``run(op_stack, psi, labels, key) -> (final_state_vector, labels, measurement_outcomes)``
+        where ``labels`` is ``(*ensemble, layout.label_width)`` and ``measurement_outcomes`` is
         ``(*ensemble, n_measurements)``, both int32.  ``key`` is a scalar PRNG key or a
         per-trajectory key vector.
     """
     if layout.n_ops == 0:
         return _run_empty
     branches = tuple(
-        partial(_kraus_branch, base, tuple(layout.dims[q] for q in base), k, layout.leakage_sectors)
+        partial(_kraus_branch, base, tuple(layout.dims[q] for q in base), k, *layout.labels_of(base))
         for base, k in zip(layout.bases, layout.base_max_k, strict=True)
     )
     run = jax.custom_jvp(partial(_run_trajectory, layout, branches))
@@ -1903,8 +2005,8 @@ def _batched_trajectory_kernel(
 
     def run_replica(op_stack: Array, device_keys: Array) -> Array:
         psi = _zero_state_vector(layout.dims, (per_device,), dtype)
-        leaked = jnp.zeros((per_device, layout.leaked_width), dtype=jnp.int32)
-        return kernel(op_stack, psi, leaked, device_keys)[-1]
+        labels = jnp.zeros((per_device, layout.label_width), dtype=jnp.int32)
+        return kernel(op_stack, psi, labels, device_keys)[-1]
 
     return cast(Callable[[Array, Array], Array], jax.pmap(run_replica, in_axes=(None, 0), devices=list(devices)))
 
@@ -1971,45 +2073,51 @@ def _default_batch_size(layout: _KrausStackLayout, dtype: Any, num_trajectories:
 
 
 class LeakageCoherenceError(ValueError):
-    """A program's leakage-sector error bound exceeds the tolerance it was given."""
+    """A program's sector error bound exceeds the tolerance it was given."""
 
 
-class LeakageSectorTrajectorySimulator(TrajectorySimulator):
+class LeakageSectorTrajectorySimulator(_SampledTrajectorySimulator):
     r"""Trajectory simulator for qutrit programs whose leakage is incoherent, carried by leakage sector.
 
-    A trajectory of a register of qutrits carries each qutrit's *leakage sector* -- computational
-    (levels 0 and 1) or leaked (level 2) -- as a classical bit, and its state on **qubits**: a
-    leaked qutrit's qubit is held in ``|0>``.  That is ``2**n`` amplitudes for ``n`` qutrits
-    rather than ``3**n``, so a qutrit simulation costs about what a qubit one does.
+    A trajectory carries each qutrit's *leakage sector* -- computational (levels 0 and 1) or leaked
+    (level 2) -- as a classical label, and its state on **qubits**: a leaked qutrit's qubit is held
+    in ``|0>``.  That is ``2**n`` amplitudes for ``n`` qutrits rather than ``3**n``, so a qutrit
+    simulation costs about what a qubit one does.
 
     It simulates each operation followed by an unrecorded measurement of every qutrit's
     leakage sector, :math:`\Delta(\rho) = \sum_s P_s \rho P_s`.  A trajectory samples that
     measurement's outcome, so after each operation its sector is definite, never a superposition
-    or a probability, which is why a bit per qutrit describes it; leakage and seepage change it
-    from one operation to the next.  Each merged operation
-    is written per input sector with :func:`quax.leakage_sector_kraus`.
+    or a probability, which is why a label per qutrit describes it; leakage and seepage change it
+    from one operation to the next.  Each merged operation is written per input sector with
+    :func:`quax.sector_kraus`.
 
     This is exact for any operation that never leaves a coherent superposition of computational
     and leaked states: incoherent leakage and seepage, relaxation, dephasing, gates on the
     computational levels, and action that depends on whether another qutrit of the same
     operation is leaked (a leaked partner that dephases a qubit, or makes it leak).  Otherwise
-    the error is bounded: :attr:`coherence` sums :func:`quax.leakage_sector_coherence` over the
+    the error is bounded: :attr:`coherence` sums :func:`quax.sector_coherence` over the
     operations as applied, each the largest over its input sectors, and every outcome distribution
     is within ``coherence / 2`` of the exact one in total variation.  The bound is a worst case:
     it is first order in a leakage amplitude, while outcome statistics err only once a later
-    operation turns the dropped coherence back into population.  A coherent 1–2 rotation makes the bound large;
-    thermal excitation through the harmonic :math:`a^\dagger` makes it small but non-zero, and through one
-    jump operator per transition leaves it zero.  Merging operations can only make the simulation more
-    exact, so ``max_subsystem_size`` changes the bound but never adds error.
+    operation turns the dropped coherence back into population.  A coherent 1–2 rotation makes the
+    bound large; thermal excitation through the harmonic :math:`a^\dagger` makes it small but
+    non-zero, and through one jump operator per transition leaves it zero.  Merging operations can
+    only make the simulation more exact, so ``max_subsystem_size`` changes the bound but never adds
+    error.
 
-    Parametric gates must be defined on qubits, so that they act on the computational levels
-    alone.  The bound then does not depend on the parameters, and is computed once, at
+    **Sectors.**  By default every qutrit is split by leakage, :meth:`quax.Sectors.leakage`, and
+    any other qudit is left whole, so a register may mix qubits and qutrits.  Pass ``sectors`` to
+    choose per qudit: for instance, leave whole, with :meth:`quax.Sectors.trivial`, a qutrit that
+    a coherent 1–2 rotation acts on.  It is then carried on all three levels and keeps that
+    coherence exactly, while the other qutrits stay at qubit cost.
+
+    Parametric gates on a split qudit must act on levels that one of its sectors holds -- for
+    leakage sectors, gates defined on qubits -- so that they never move a trajectory between
+    sectors.  The bound then does not depend on the parameters, and is computed once, at
     construction.
 
     Measurement outcomes are an instrument's outcome indices, as from :class:`TrajectorySimulator`.
     """
-
-    _leakage_sectors = True
 
     def __init__(
         self,
@@ -2021,10 +2129,12 @@ class LeakageSectorTrajectorySimulator(TrajectorySimulator):
         evolution_dtype: Any | None = None,
         devices: Sequence[Any] | None = None,
         coherence_tolerance: float = 1e-3,
+        sectors: Sequence[qx.Sectors] | None = None,
     ) -> None:
         """Prepare a leakage-sector trajectory simulator.
 
-        :param program: Any Quil program, including measurements and resets, on qutrits.
+        :param program: Any Quil program, including measurements and resets, on qutrits and
+            other qudits.
         :param qubits: Register order; see :meth:`ProgramSimulator.__init__`.
         :param noise_model: Optional noise model. Instructions with no channel are ideal.
         :param max_subsystem_size: Compressor merge budget; see :class:`TrajectorySimulator`.
@@ -2034,8 +2144,11 @@ class LeakageSectorTrajectorySimulator(TrajectorySimulator):
             ``jax.devices()``.
         :param coherence_tolerance: Largest accepted :attr:`coherence`: twice the largest accepted
             total-variation error of any outcome distribution.
-        :raises ValueError: If the register is not all qutrits, a parametric gate is not defined
-            on qubits, or ``evolution_dtype`` is not complex.
+        :param sectors: Each register qudit's :class:`quax.Sectors`, in register order. Defaults to
+            leakage sectors for every qutrit and the whole qudit for any other.
+        :raises ValueError: If no qudit is split into sectors, *sectors* do not fit the register,
+            a parametric gate spans more than one sector of a qudit, or ``evolution_dtype`` is not
+            complex.
         :raises LeakageCoherenceError: If :attr:`coherence` exceeds ``coherence_tolerance``.
         """
         super().__init__(
@@ -2045,53 +2158,64 @@ class LeakageSectorTrajectorySimulator(TrajectorySimulator):
             max_subsystem_size=max_subsystem_size,
             evolution_dtype=evolution_dtype,
             devices=devices,
+            sectors=sectors,
         )
-        if any(d != 3 for d in self.dims):
+        if not self._layout.labelled_qudits:
             raise ValueError(
-                f"Leakage sectors need a register of qutrits, but its dimensions are {self.dims}; "
-                "use TrajectorySimulator."
+                f"No qudit of this register, of dimensions {self.dims}, is split into sectors: with every "
+                "qudit whole there is nothing to carry by sector. Use TrajectorySimulator."
             )
         params = jnp.zeros(self.num_parameters)
-        for op in self._resolution.ops:
-            if isinstance(op, ParametricGate) and any(d != 2 for d in op(params).dims[0]):
-                raise ValueError(
-                    "Leakage sectors need parametric gates defined on qubits, so that they leave "
-                    f"level 2 alone, but one acts on dims {op(params).dims[0]}."
-                )
+        for op, subsystem in zip(self._resolution.ops, self._resolution.subsystems, strict=True):
+            if isinstance(op, ParametricGate):
+                _check_parametric_gate(op(params), subsystem, self._sectors)
         self.coherence_tolerance = float(coherence_tolerance)
         operations = self.operations(params if self.num_parameters else None)
         contributions = np.array(
             [
-                float(qx.leakage_sector_coherence(_promote_to_register(op, tuple(subsystem), self.dims)))
+                0.0
+                if self._layout.unlabelled(tuple(subsystem))
+                else float(
+                    qx.sector_coherence(
+                        _promote_to_register(op, tuple(subsystem), self.dims), [self._sectors[q] for q in subsystem]
+                    )
+                )
                 for op, subsystem in operations
             ]
         )
         #: Bound on the diamond-norm distance between the evolution carried by sector and the exact
-        #: one: the sum of :func:`quax.leakage_sector_coherence` over the operations as applied.
+        #: one: the sum of :func:`quax.sector_coherence` over the operations as applied.
         self.coherence = float(contributions.sum())
         if self.coherence > self.coherence_tolerance:
             worst = [int(i) for i in np.argsort(contributions)[::-1][:3] if contributions[i] > 0]
             largest = "; ".join(
-                f"operation {i} on qutrits {tuple(operations[i][1])}: {contributions[i]:.3g}" for i in worst
+                f"operation {i} on qudits {tuple(operations[i][1])}: {contributions[i]:.3g}" for i in worst
             )
             raise LeakageCoherenceError(
-                f"The leakage-sector error bound for this program is {self.coherence:.3g}, above "
-                f"coherence_tolerance {self.coherence_tolerance:.3g}. Largest contributions: {largest}. Use "
-                "TrajectorySimulator, or raise coherence_tolerance if that error is acceptable."
+                f"The sector error bound for this program is {self.coherence:.3g}, above "
+                f"coherence_tolerance {self.coherence_tolerance:.3g}. Largest contributions: {largest}. Leave "
+                "those qudits whole with sectors=, use TrajectorySimulator, or raise coherence_tolerance if "
+                "that error is acceptable."
             )
 
+    def _default_sectors(self, dims: tuple[int, ...]) -> tuple[qx.Sectors, ...]:
+        """Give leakage sectors to every qutrit, and leave any other qudit whole."""
+        return tuple(qx.Sectors.leakage() if d == 3 else qx.Sectors.trivial(d) for d in dims)
+
     @property
-    def qubit_dims(self) -> tuple[int, ...]:
-        """Dimensions of the state a trajectory carries: one qubit per qutrit."""
+    def sectors(self) -> tuple[qx.Sectors, ...]:
+        """Each register qudit's sectors."""
+        return self._sectors
+
+    @property
+    def carried_dims(self) -> tuple[int, ...]:
+        """Dimensions of the state a trajectory carries: each qudit's carried dimension, a qubit per leakage qutrit."""
         return self._layout.dims
 
-    def adapt(self, compressed: Circuit) -> Circuit:
-        """Pass the merged circuit through: :func:`quax.leakage_sector_kraus` takes it as it is.
-
-        A merged channel stays a superoperator, which quax writes with ``4**k`` Kraus operators per
-        sector block; as a Kraus map on the qutrits it would carry ``9**k``.
-        """
-        return compressed
+    @property
+    def labelled_qudits(self) -> tuple[int, ...]:
+        """The register qudits a trajectory keeps a sector label for, in the order of the label columns."""
+        return self._layout.labelled_qudits
 
     def compute(  # type: ignore[override]
         self,
@@ -2105,16 +2229,39 @@ class LeakageSectorTrajectorySimulator(TrajectorySimulator):
             program.
         :param key: JAX PRNG key (required): a scalar key runs one trajectory, a batch of keys one
             trajectory each.
-        :param initial_state: ``(state, leaked)`` to start from: a state on :attr:`qubit_dims`,
-            each leaked qutrit's qubit in ``|0>``, and each qutrit's sector (1 = leaked). Omit to
-            start from the all-zero register.
-        :return: ``(state, leaked, outcomes)``: the final state on :attr:`qubit_dims`, each
-            qutrit's final sector, ``(*ensemble, n_qutrits)``, and the measurement outcomes,
-            ``(*ensemble, n_measurements)``.
+        :param initial_state: ``(state, labels)`` to start from: a state on :attr:`carried_dims`,
+            and the sector of each of :attr:`labelled_qudits` (for leakage sectors, 1 = leaked, its
+            qubit in ``|0>``). Omit to start from the all-zero register.
+        :return: ``(state, labels, outcomes)``: the final state on :attr:`carried_dims`, the final
+            sector of each of :attr:`labelled_qudits`, ``(*ensemble, len(labelled_qudits))``, and
+            the measurement outcomes, ``(*ensemble, n_measurements)``.
         :raises ValueError: If ``key`` is omitted.
         """
-        state, leaked = (None, None) if initial_state is None else initial_state
-        return self._trajectories(params, key, state, leaked)
+        state, labels = (None, None) if initial_state is None else initial_state
+        return self._trajectories(params, key, state, labels)
+
+
+def _check_parametric_gate(gate: qx.Unitary, subsystem: Sequence[int], sectors: Sequence[qx.Sectors]) -> None:
+    """Refuse a parametric gate that could move a trajectory between the sectors of a qudit it acts on.
+
+    A gate defined at a lower dimension than the register acts on each qudit's leading levels and
+    as the identity above them.  It keeps the sectors apart, whatever its parameters, when those
+    leading levels lie inside one sector of each split qudit -- for leakage sectors, a gate on
+    qubits -- so the error bound computed at construction holds for every parameter value.
+
+    :raises ValueError: If the gate's levels on a split qudit span more than one of its sectors.
+    """
+    for q, levels in zip(subsystem, gate.dims[0], strict=True):
+        qudit = sectors[q]
+        if qudit.num_sectors == 1:
+            continue
+        leading = np.eye(qudit.dim)[:, :levels]
+        if not any(np.allclose(p @ leading, leading) for p in np.asarray(qudit.projectors)):
+            raise ValueError(
+                f"A parametric gate acts on levels 0 to {levels - 1} of qudit {q}, which span more than one of its "
+                "sectors, so its parameters could move a trajectory between sectors coherently. Define parametric "
+                "gates on levels one sector holds (for leakage sectors, on qubits), or leave that qudit whole."
+            )
 
 
 __all__ = [
