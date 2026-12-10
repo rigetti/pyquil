@@ -802,15 +802,29 @@ a qubit simulation does.
 A sector of :math:`k` qutrits is the bit mask of the leaked ones, qutrit 0 the most
 significant bit, with projector :math:`P_s`. The simulator applies each operation
 followed by an unrecorded measurement of every qutrit's sector, the pinching
-:math:`\Delta(\rho) = \sum_s P_s \rho P_s`. A trajectory then starts in one sector
-and stays in one, which is why a bit per qutrit describes it. That is exact for any
-operation that *keeps the sectors apart*, mapping a state inside one sector to a
-mixture over sectors: incoherent leakage and seepage (a jump
-:math:`|2\rangle\langle 1|` and its reverse), relaxation and dephasing, gates on the
-computational levels, and action that depends on whether another qutrit of the same
-operation is leaked (a leaked partner that dephases its neighbour, or makes it
-leak). A coherent 1–2 rotation does not keep the sectors apart, nor does thermal
-excitation acting on a superposition of :math:`|0\rangle` and :math:`|1\rangle`.
+:math:`\Delta(\rho) = \sum_s P_s \rho P_s`. In a trajectory that measurement has an
+outcome, sampled by the Born rule like any other Kraus index, so a trajectory's
+sector is never a superposition or a probability: after each operation it is one
+definite sector, which is why a bit per qutrit describes it. It can change from one
+operation to the next, when a qutrit leaks or seeps, and the probabilities live in
+the ensemble of trajectories. That is exact for any operation that *keeps the
+sectors apart*, mapping a state inside one sector to a mixture over sectors:
+incoherent leakage and seepage (a jump :math:`|2\rangle\langle 1|` and its
+reverse), relaxation and dephasing, gates on the computational levels, and action
+that depends on whether another qutrit of the same operation is leaked (a leaked
+partner that dephases its neighbour, or makes it leak).
+
+A coherent 1–2 rotation does not keep the sectors apart. Nor does thermal
+excitation when it is modelled with the harmonic raising operator
+:math:`a^\dagger = |1\rangle\langle 0| + \sqrt{2}\,|2\rangle\langle 1|`: a single
+jump operator drives the 0–1 and 1–2 transitions together, so it takes
+:math:`\alpha|0\rangle + \beta|1\rangle` to
+:math:`\alpha|1\rangle + \sqrt{2}\,\beta|2\rangle`, a coherent superposition
+across sectors. Relaxation by :math:`a` does not have this problem, since it takes
+each sector into a single one. With one jump operator per transition,
+:math:`|1\rangle\langle 0|` and :math:`|2\rangle\langle 1|`, as the secular
+approximation gives a transmon, whose two transitions differ by the anharmonicity,
+excitation keeps the sectors apart and adds nothing to the bound below.
 
 Each merged operation on :math:`k` qutrits is written by
 :func:`quax.leakage_sector_kraus` as blocks :math:`\mathcal{E}_{ts}`, one Kraus map
@@ -832,8 +846,9 @@ exact one in trace norm, so every outcome distribution is within
 ``coherence / 2`` in total variation. Construction raises
 ``LeakageCoherenceError``, naming the largest contributions, when ``coherence``
 exceeds ``coherence_tolerance`` (default ``1e-3``). Incoherent leakage gives zero
-to rounding; thermal excitation gives about its rate times the duration; a
-coherent 1–2 rotation gives about its angle. Parametric gates must be defined on
+to rounding; thermal excitation through :math:`a^\dagger` gives about
+:math:`2\sqrt{2}` times its rate times the duration; a coherent 1–2 rotation gives
+about its angle. Parametric gates must be defined on
 qubits, so they leave :math:`|2\rangle` alone and the bound does not depend on
 the parameters: it is computed once, at construction.
 
