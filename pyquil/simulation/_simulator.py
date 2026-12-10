@@ -1270,8 +1270,7 @@ def _check_sectors(sectors: tuple[qx.Sectors, ...], dims: tuple[int, ...]) -> tu
     """Check that *sectors* describe the register: one per qudit, of its dimension.
 
     :raises TypeError: If an entry is not a :class:`quax.Sectors`.
-    :raises ValueError: If the count or a dimension does not match, or a qudit left whole is
-        carried at another dimension than its own.
+    :raises ValueError: If the count or a dimension does not match.
     """
     if len(sectors) != len(dims):
         raise ValueError(f"sectors has {len(sectors)} entries, but the register has {len(dims)} qudits.")
@@ -1281,11 +1280,6 @@ def _check_sectors(sectors: tuple[qx.Sectors, ...], dims: tuple[int, ...]) -> tu
         if qudit.dim != d:
             raise ValueError(
                 f"sectors[{q}] describes a qudit of dimension {qudit.dim}, but qudit {q} has dimension {d}."
-            )
-        if qudit.num_sectors == 1 and qudit.carried_dim != d:
-            raise ValueError(
-                f"sectors[{q}] is a single sector carried at dimension {qudit.carried_dim}; a qudit left whole "
-                f"is carried at its own dimension, {d}."
             )
     return sectors
 
@@ -1453,9 +1447,7 @@ def _op_to_kraus_matrix(op: CircuitOp) -> tuple[Array, int, bool]:
     the homogeneous array ``lax.scan`` needs; and every operator is expressed in Kraus form so a
     single, uniform ``jax.lax.switch`` branch (Kraus trajectory sampling) handles every type:
 
-    - ``qx.Unitary`` → its own matrix, as a one-operator Kraus map.  Going through
-      ``qx.to_kraus`` would diagonalise the Choi matrix to recover a rank-one channel: ``d²``
-      operators of which one is non-zero, at the cost of an eigendecomposition per call.
+    - ``qx.Unitary`` → its own matrix, as a one-operator Kraus map.
     - ``qx.KrausMap`` → itself.
     - ``qx.QuantumInstrument`` → its outcome and Kraus axes are merged into a single Kraus axis
       (replicating the flattening in :func:`quax.targeted_apply_instrument_to_state_vector`).
@@ -1584,7 +1576,7 @@ def _sector_matrix(op: CircuitOp, sectors: Sequence[qx.Sectors]) -> Array:
     output sector, operator) order, so a sampled index ``i`` decodes to outcome
     ``i // (n_out * m)`` and output sector ``(i // m) % n_out``, ``m`` being the block size.
     """
-    blocks: Array = qx.sector_kraus(op, sectors).matrix
+    blocks: Array = qx.sector_kraus(op, tuple(sectors)).matrix
     return blocks.reshape(blocks.shape[0], -1, *blocks.shape[-2:])
 
 
@@ -1621,7 +1613,7 @@ class _KrausStackLayout:
 
     dims: tuple[int, ...]
     register_dims: tuple[int, ...]
-    sectors: tuple[qx.Sectors, ...] = field(compare=False, repr=False)
+    sectors: tuple[qx.Sectors, ...]
     subsystems: tuple[tuple[int, ...], ...]
     bases: tuple[tuple[int, ...], ...]
     branch_index: tuple[int, ...]
@@ -2177,7 +2169,8 @@ class LeakageSectorTrajectorySimulator(_SampledTrajectorySimulator):
                 if self._layout.unlabelled(tuple(subsystem))
                 else float(
                     qx.sector_coherence(
-                        _promote_to_register(op, tuple(subsystem), self.dims), [self._sectors[q] for q in subsystem]
+                        _promote_to_register(op, tuple(subsystem), self.dims),
+                        tuple(self._sectors[q] for q in subsystem),
                     )
                 )
                 for op, subsystem in operations
@@ -2255,8 +2248,7 @@ def _check_parametric_gate(gate: qx.Unitary, subsystem: Sequence[int], sectors: 
         qudit = sectors[q]
         if qudit.num_sectors == 1:
             continue
-        leading = np.eye(qudit.dim)[:, :levels]
-        if not any(np.allclose(p @ leading, leading) for p in np.asarray(qudit.projectors)):
+        if not any(set(range(levels)) <= set(sector) for sector in qudit.levels):
             raise ValueError(
                 f"A parametric gate acts on levels 0 to {levels - 1} of qudit {q}, which span more than one of its "
                 "sectors, so its parameters could move a trajectory between sectors coherently. Define parametric "
