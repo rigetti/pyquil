@@ -43,7 +43,7 @@ from __future__ import annotations
 
 import heapq
 import warnings
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property, reduce
 from operator import mul
@@ -311,7 +311,7 @@ class Circuit:
             converted.append((qx.to_superop(channel), subsystem))
         return self.with_ops(converted)
 
-    def to_kraus_maps(self) -> Circuit:
+    def to_kraus_maps(self, where: Callable[[tuple[int, ...]], bool] | None = None) -> Circuit:
         """Convert channels to :class:`~quax.KrausMap` operators.
 
         ``SuperOp``, ``Choi`` and ``PauliLiouville`` operations become ``KrausMap`` operations.
@@ -328,12 +328,14 @@ class Circuit:
         what makes it a function of the circuit's structure alone -- independent of any
         parameter value -- and keeps this conversion ``jax.jit``-traceable.
 
-        :return: A circuit with no dense superoperators.
+        :param where: Convert only the operations on a subsystem this accepts; by default, every one.
+        :return: A circuit with no dense superoperators, or none on a subsystem *where* accepts.
         """
         converted: list[Placement] = []
         decomposed = False
         for op, subsystem in self.ops:
-            if isinstance(op, qx.SuperOperator) and not isinstance(op, qx.KrausMap):
+            selected = where is None or where(tuple(subsystem))
+            if selected and isinstance(op, qx.SuperOperator) and not isinstance(op, qx.KrausMap):
                 # JAX defines its flags dynamically, so they are read through ``config.values``:
                 # attribute access works at runtime but is invisible to type checkers.  The
                 # condition is a static config read, so under ``jax.jit`` this fires on the first

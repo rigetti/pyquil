@@ -23,6 +23,8 @@ the trajectory simulator's ``resolve``/``compress``/``adapt`` pipeline.  Compres
     The simulators are **big-endian**: ``qubits[0]`` is the most significant subsystem.
 """
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -527,17 +529,8 @@ class TestSampleProgramTrajectories:
 
         assert _default_batch_size(sim._layout, jnp.complex128, 7, 1) == 7
         assert _default_batch_size(sim._layout, jnp.complex128, 10_000, 4) == 2_500
-        wide = _KrausStackLayout.from_plan(sim.plan, sim._resolution.ops, sim.dims)
-        huge = _KrausStackLayout(
-            dims=(2,) * 30,
-            subsystems=wide.subsystems,
-            bases=wide.bases,
-            branch_index=wide.branch_index,
-            base_max_k=wide.base_max_k,
-            divisors=wide.divisors,
-            measure_positions=wide.measure_positions,
-            d_max=wide.d_max,
-        )
+        wide = _KrausStackLayout.from_plan(sim.plan, sim._resolution.ops, sim._sectors)
+        huge = dataclasses.replace(wide, dims=(2,) * 30)
         assert _default_batch_size(huge, jnp.complex128, 10_000, 1) == 1
 
 
@@ -1355,7 +1348,7 @@ class TestTrajectoryInitialState:
 
     def test_a_mismatched_register_is_rejected(self):
         simulator = TrajectorySimulator(Program(X(0)), qubits=[0])
-        with pytest.raises(ValueError, match=r"dims \(2, 2\) but this simulator's register is \(2,\)"):
+        with pytest.raises(ValueError, match=r"dims \(2, 2\) but this simulator evolves \(2,\)"):
             simulator.compute(None, jax.random.key(0), qx.zero_state_vector(dims=(2, 2)))
 
     def test_the_initial_state_is_cast_to_the_evolution_dtype(self):

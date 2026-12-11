@@ -8,8 +8,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 A pull request that changes something a user would notice adds a bullet under
 "Unreleased"; the release renames that heading.  See
 [CONTRIBUTING.md](https://github.com/rigetti/pyquil/blob/master/CONTRIBUTING.md#updating-the-changelog).
+Keep entries concise and direct, and write them for package users: say what changed
+for them, not how it was implemented.
 
 ## Unreleased
+
+### Added
+
+- `LeakageSectorTrajectorySimulator` (experimental, `pyquil.simulation._simulator`): trajectories of
+  a qutrit program that carry each qutrit's leakage sector as a classical label and the state on
+  qubits, `2**n` amplitudes rather than `3**n`.
+
+### Changed
+
+- `TrajectorySimulator.sample` derives wider default batches: a trajectory's working set is its
+  state and one Kraus set, since quax samples each operator from the reduced density matrix.
 
 ### Documentation
 
