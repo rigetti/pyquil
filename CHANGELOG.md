@@ -8,6 +8,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 A pull request that changes something a user would notice adds a bullet under
 "Unreleased"; the release renames that heading.  See
 [CONTRIBUTING.md](https://github.com/rigetti/pyquil/blob/master/CONTRIBUTING.md#updating-the-changelog).
+Keep entries concise and direct, and write them for package users: say what changed
+for them, not how it was implemented.
 
 ## Unreleased
 
@@ -15,13 +17,7 @@ A pull request that changes something a user would notice adds a bullet under
 
 - `LeakageSectorTrajectorySimulator` (experimental, `pyquil.simulation._simulator`): trajectories of
   a qutrit program that carry each qutrit's leakage sector as a classical label and the state on
-  qubits, `2**n` amplitudes rather than `3**n`. Exact for incoherent leakage, seepage and
-  leak-conditioned action; otherwise its `coherence` bounds the error in every outcome distribution,
-  and a program whose bound exceeds `coherence_tolerance` raises `LeakageCoherenceError`. A
-  `sectors=` argument chooses each qudit's split (`quax.Sectors`), so a qutrit with coherent 1–2
-  rotations can be left whole, and registers may mix qubits and qutrits. It shares its kernel with
-  `TrajectorySimulator`, which leaves every qudit whole. Needs quax's `sector_kraus` (rigetti-quax
-  0.7.13). See "Leakage sectors" in the simulation architecture docs.
+  qubits, `2**n` amplitudes rather than `3**n`.
 
 ### Changed
 
