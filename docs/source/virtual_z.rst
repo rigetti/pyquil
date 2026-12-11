@@ -1,3 +1,6 @@
+.. meta::
+   :ai-disclosure ai-provider=Anthropic ai-model=claude-opus-5-5: ai-assisted
+
 .. _virtual_z:
 
 Virtual Z gates
