@@ -3305,14 +3305,14 @@ httpx = ">=0.21.0"
 
 [[package]]
 name = "rigetti-quax"
-version = "0.7.6"
+version = "0.7.13"
 description = "A high-performance library for quantum information science built on top of JAX"
 optional = false
 python-versions = "<4.0,>=3.11"
 groups = ["main"]
 files = [
-    {file = "rigetti_quax-0.7.6-py3-none-any.whl", hash = "sha256:9a0b608a43af0128a51778d4fe4f56a80b5173e5201ec78310628bb41d32226b"},
-    {file = "rigetti_quax-0.7.6.tar.gz", hash = "sha256:6bad9ce0bb4b3e520f60b233f40d7d0b1449165712ef69c4e627afc0a1b98929"},
+    {file = "rigetti_quax-0.7.13-py3-none-any.whl", hash = "sha256:b4963b1cf081dc1c3dfc0df6dd7c0dc3b5a110c199f6b71a328b3e15eb9a61f2"},
+    {file = "rigetti_quax-0.7.13.tar.gz", hash = "sha256:0b86cae4a4547d4faac2d203a76bca760c20a222caceaf94926bc419e81873bc"},
 ]
 
 [package.dependencies]
@@ -4178,4 +4178,4 @@ latex = ["ipython"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11, <3.13"
-content-hash = "3aec9246b8b2a9130889a46cb06e98a1d64d4fd19b24d1f57e6dad6f90a3adb1"
+content-hash = "97bed79b293b5832113e2507867494dd5ab219044344062c8cf265da788c3f03"
