@@ -44,6 +44,7 @@ If you’re new to pyQuil, head to the `getting started <getting_started>`_ guid
    :caption: Quil-T
 
    quilt
+   virtual_z
    quilt_getting_started
    quilt_waveforms
    quilt_parametric
