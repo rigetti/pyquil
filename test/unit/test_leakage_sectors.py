@@ -229,6 +229,29 @@ def test_a_leaked_initial_state_seeps_back():
     np.testing.assert_allclose(np.abs(np.asarray(psi.matrix)), [[0.0, 1.0]] * 4, atol=1e-6)
 
 
+@pytest.mark.parametrize(
+    ("amplitudes", "label", "match"),
+    [([0.0, 1.0], 1, "weight on carried states of qudit 0"), ([1.0, 0.0], 2, "sector outside 0 to 1")],
+)
+def test_an_initial_state_outside_its_labelled_sector_is_refused(amplitudes, label, match):
+    """A qutrit labelled leaked must have its qubit in |0>, and a label must name one of its sectors."""
+    simulator = LeakageSectorTrajectorySimulator(Program(I(0)), noise_model=NoiseModel.from_channels([_leak(0.1)]))
+    start = qx.StateVector.from_matrix(jnp.array(amplitudes, dtype=complex), simulator.carried_dims)
+    with pytest.raises(ValueError, match=match):
+        simulator.compute(None, jax.random.split(jax.random.key(3), 4), (start, jnp.array([label])))
+
+
+def test_the_bound_does_not_depend_on_parameters_merged_between_noisy_operations():
+    """A parametric gate between two noisy idles: the bound is summed before merging, so it holds for any angle."""
+    program = Program(Declare("theta", "REAL"), I(0), RX(MemoryReference("theta"), 0), I(0))
+    noise_model = NoiseModel.from_channels([Channel.from_lindbladian(I(0), _thermal(1e-5))])
+    merged = LeakageSectorTrajectorySimulator(program, noise_model=noise_model)
+    apart = LeakageSectorTrajectorySimulator(program, noise_model=noise_model, max_subsystem_size=0)
+    one = LeakageSectorTrajectorySimulator(Program(I(0)), noise_model=noise_model).coherence
+    assert len(merged.operations(jnp.zeros(1))) == 1
+    assert merged.coherence == apart.coherence == pytest.approx(2 * one, rel=1e-6)
+
+
 def test_a_parametric_program_traces_under_jit_and_vmap():
     channel = Channel.from_lindbladian(I(0), _lindbladian(np.sqrt(0.5) * _ket_bra((2,), (1,), QUTRIT), dims=QUTRIT))
     program = Program(Declare("theta", "REAL"), Declare("ro", "BIT", 1), RX(MemoryReference("theta"), 0), I(0))

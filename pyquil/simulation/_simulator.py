@@ -1186,7 +1186,43 @@ class _SampledTrajectorySimulator(ProgramSimulator):
         psi = self._zero_state(ensemble_size) if state is None else self._start_state(state, ensemble_size)
         labels = jnp.zeros((), jnp.int32) if labels is None else jnp.asarray(labels, jnp.int32)
         labels = jnp.broadcast_to(labels, (*psi.ensemble_size, self._layout.label_width))
+        if state is not None:
+            self._check_start(psi, labels)
         return self._kernel(self._op_stack(params), psi, labels, key)
+
+    @final
+    def _check_start(self, psi: qx.StateVector, labels: Array) -> None:
+        """Refuse labels out of range, or a state with weight outside its labelled sectors.
+
+        A qudit labelled with sector ``s`` is carried on that sector's levels, the leading states of
+        its carried space; the states above them must be empty.  For leakage sectors, a leaked
+        qutrit's qubit must be in ``|0>``.  Traced values, under :func:`jax.jit` or :func:`jax.vmap`,
+        are not checked.
+
+        :raises ValueError: If a label names no sector of its qudit, or the state has weight on a
+            carried state its label's sector does not hold.
+        """
+        if isinstance(psi.matrix, jax.core.Tracer) or isinstance(labels, jax.core.Tracer):
+            return
+        dims = self._layout.dims
+        amplitudes = np.asarray(psi.matrix).reshape(*psi.ensemble_size, *dims)
+        labels = np.asarray(labels)
+        ensemble_axes = len(psi.ensemble_size)
+        tolerance = 10 * np.finfo(amplitudes.dtype).eps
+        for column, qudit in enumerate(self._layout.labelled_qudits):
+            sizes = np.array([len(levels) for levels in self._sectors[qudit].levels])
+            label = labels[..., column]
+            if np.any((label < 0) | (label >= len(sizes))):
+                raise ValueError(f"initial_state labels qudit {qudit} with a sector outside 0 to {len(sizes) - 1}.")
+            # Move this qudit's carried axis last and sum the weight above each trajectory's sector.
+            moved = np.moveaxis(np.abs(amplitudes) ** 2, ensemble_axes + qudit, -1)
+            per_level = moved.reshape(*psi.ensemble_size, -1, dims[qudit]).sum(axis=-2)
+            outside = np.arange(dims[qudit]) >= sizes[label][..., None]
+            if np.any((per_level * outside).sum(axis=-1) > tolerance):
+                raise ValueError(
+                    f"initial_state has weight on carried states of qudit {qudit} that its labelled sector does "
+                    "not hold. For leakage sectors, a qutrit labelled leaked (1) must have its qubit in |0>."
+                )
 
     @final
     def _start_state(self, state: qx.StateVector, ensemble_size: tuple[int, ...]) -> qx.StateVector:
@@ -2083,19 +2119,18 @@ class LeakageSectorTrajectorySimulator(_SampledTrajectorySimulator):
     from one operation to the next.  Each merged operation is written per input sector with
     :func:`quax.sector_kraus`.
 
-    This is exact for any operation that never leaves a coherent superposition of computational
-    and leaked states: incoherent leakage and seepage, relaxation, dephasing, gates on the
-    computational levels, and action that depends on whether another qutrit of the same
-    operation is leaked (a leaked partner that dephases a qubit, or makes it leak).  Otherwise
-    the error is bounded: :attr:`coherence` sums :func:`quax.sector_coherence` over the
-    operations as applied, each the largest over its input sectors, and every outcome distribution
-    is within ``coherence / 2`` of the exact one in total variation.  The bound is a worst case:
-    it is first order in a leakage amplitude, while outcome statistics err only once a later
-    operation turns the dropped coherence back into population.  A coherent 1–2 rotation makes the
-    bound large; thermal excitation through the harmonic :math:`a^\dagger` makes it small but
-    non-zero, and through one jump operator per transition leaves it zero.  Merging operations can
-    only make the simulation more exact, so ``max_subsystem_size`` changes the bound but never adds
-    error.
+    This is exact when no operation leaves a superposition of computational and leaked states:
+    incoherent leakage and seepage, relaxation, dephasing, gates on the computational levels, and
+    action that depends on whether a partner qutrit is leaked.  When an operation does leave such
+    a superposition, the simulator discards it.  :attr:`coherence` bounds the resulting error:
+    every outcome distribution is within ``coherence / 2`` of the exact one in total variation
+    distance.  The bound is conservative, since a discarded superposition changes outcome
+    statistics only if a later operation turns it back into population.  A coherent 1–2 rotation
+    makes it large, and thermal excitation through :math:`a^\dagger` small but non-zero.  It is
+    computed for the program's operations one at a time, so it depends neither on the gate
+    parameters nor on ``max_subsystem_size``.  A merged operation discards superpositions only at
+    its end; in numerical checks its bound never exceeded the sum of its parts', so the bound
+    still covers the merged simulation, though this is not proven in general.
 
     **Sectors.**  By default every qutrit is split by leakage, :meth:`quax.Sectors.leakage`, and
     any other qudit is left whole, so a register may mix qubits and qutrits.  Pass ``sectors`` to
@@ -2105,8 +2140,7 @@ class LeakageSectorTrajectorySimulator(_SampledTrajectorySimulator):
 
     Parametric gates on a split qudit must act on levels that one of its sectors holds -- for
     leakage sectors, gates defined on qubits -- so that they never move a trajectory between
-    sectors.  The bound then does not depend on the parameters, and is computed once, at
-    construction.
+    sectors.
 
     Measurement outcomes are an instrument's outcome indices, as from :class:`TrajectorySimulator`.
     """
@@ -2158,26 +2192,34 @@ class LeakageSectorTrajectorySimulator(_SampledTrajectorySimulator):
                 "qudit whole there is nothing to carry by sector. Use TrajectorySimulator."
             )
         params = jnp.zeros(self.num_parameters)
-        for op, subsystem in zip(self._resolution.ops, self._resolution.subsystems, strict=True):
-            if isinstance(op, ParametricGate):
+        parametric = [isinstance(op, ParametricGate) for op in self._resolution.ops]
+        for op, subsystem, is_parametric in zip(
+            self._resolution.ops, self._resolution.subsystems, parametric, strict=True
+        ):
+            if is_parametric:
                 _check_parametric_gate(op(params), subsystem, self._sectors)
         self.coherence_tolerance = float(coherence_tolerance)
-        operations = self.operations(params if self.num_parameters else None)
+        # The bound is summed over the program's operations before merging: a parametric gate,
+        # held to one sector per qudit, contributes nothing, so the sum holds for every parameter
+        # value.  The bound of a merged operation would depend on the parameters of the gates
+        # merged into it.
+        operations = self.resolve(params if self.num_parameters else None)
         contributions = np.array(
             [
                 0.0
-                if self._layout.unlabelled(tuple(subsystem))
+                if is_parametric or self._layout.unlabelled(tuple(subsystem))
                 else float(
                     qx.sector_coherence(
                         _promote_to_register(op, tuple(subsystem), self.dims),
                         tuple(self._sectors[q] for q in subsystem),
                     )
                 )
-                for op, subsystem in operations
+                for (op, subsystem), is_parametric in zip(operations, parametric, strict=True)
             ]
         )
         #: Bound on the diamond-norm distance between the evolution carried by sector and the exact
-        #: one: the sum of :func:`quax.sector_coherence` over the operations as applied.
+        #: one: the sum of :func:`quax.sector_coherence` over the program's operations, before
+        #: merging.
         self.coherence = float(contributions.sum())
         if self.coherence > self.coherence_tolerance:
             worst = [int(i) for i in np.argsort(contributions)[::-1][:3] if contributions[i] > 0]
@@ -2228,7 +2270,9 @@ class LeakageSectorTrajectorySimulator(_SampledTrajectorySimulator):
         :return: ``(state, labels, outcomes)``: the final state on :attr:`carried_dims`, the final
             sector of each of :attr:`labelled_qudits`, ``(*ensemble, len(labelled_qudits))``, and
             the measurement outcomes, ``(*ensemble, n_measurements)``.
-        :raises ValueError: If ``key`` is omitted.
+        :raises ValueError: If ``key`` is omitted, or ``initial_state`` labels a qudit with no
+            sector of it, or has weight outside a qudit's labelled sector (a leaked qutrit's qubit
+            not in ``|0>``).  The check is skipped for traced values, under :func:`jax.jit`.
         """
         state, labels = (None, None) if initial_state is None else initial_state
         return self._trajectories(params, key, state, labels)

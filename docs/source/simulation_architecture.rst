@@ -841,7 +841,7 @@ qutrits as a superoperator; as a Kraus map on the qutrits it would carry
 When an operation does leave coherence between sectors, dropping it is an error,
 and the simulator bounds it. :func:`quax.sector_coherence` gives, for one
 operation, a bound on the diamond norm of the map the pinching drops. The simulator's ``coherence`` sums it over the
-operations as applied; the state carried by sector is within ``coherence`` of the
+program's operations, before merging; the state carried by sector is within ``coherence`` of the
 exact one in trace norm, so every outcome distribution is within
 ``coherence / 2`` in total variation. Construction raises
 ``LeakageCoherenceError``, naming the largest contributions, when ``coherence``
@@ -849,18 +849,21 @@ exceeds ``coherence_tolerance`` (default ``1e-3``). Incoherent leakage gives zer
 to rounding; thermal excitation through :math:`a^\dagger` gives about
 :math:`\sqrt{2}` times its rate times the duration; a coherent 1–2 rotation gives
 about its angle. Parametric gates must be defined on
-qubits, so they leave :math:`|2\rangle` alone and the bound does not depend on
-the parameters: it is computed once, at construction. (In general, a parametric
-gate's levels on a split qudit must lie inside one of its sectors.)
+qubits, so they leave :math:`|2\rangle` alone and contribute nothing to the bound,
+which is therefore computed once, at construction. (In general, a parametric
+gate's levels on a split qudit must lie inside one of its sectors.) The bound is
+summed before merging because the bound of a merged operation depends on the
+parameters of the gates merged into it.
 
 The bound is a worst case in two ways. It compares states including their sector
 coherences, so it is first order in a leakage amplitude, while populations and
 readout statistics err only once a later operation turns that coherence back into
 population. And for an operation that spreads one input over many sectors it can
 exceed the diamond norm. Qudits an operation leaves alone do not change it.
-Merging never adds error, since a merged operation is pinched
-once rather than after each of its parts: ``max_subsystem_size`` changes the bound,
-but never makes the simulation less exact.
+A merged operation is pinched once, at its end, rather than after each of its
+parts. That the bound summed over the parts still covers it is not proven in
+general; in numerical checks on one and two qutrits, a merged operation's bound
+never exceeded the sum of its parts'.
 
 ``compute`` returns ``(state, labels, outcomes)``: the state on ``carried_dims``,
 one qubit per split qutrit; the final sector of each of ``labelled_qudits``,
