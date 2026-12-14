@@ -151,8 +151,52 @@ def builder_inited_handler(app):
         print("STDERR:", result.stderr)
 
 
+# -- "History" link in the page breadcrumbs ----------------------------------
+# See _templates/breadcrumbs.html. Only pages whose source is tracked in git get a
+# history link; pages generated during the build (e.g. apidocs/, changes.rst) are
+# gitignored and so are skipped, with explicit overrides for generated pages that
+# have a meaningful upstream source.
+
+GITHUB_REPO_URL = "https://github.com/rigetti/pyquil"
+
+# Generated docs pages (relative to the repo root) -> the tracked file they are built from.
+GENERATED_SOURCE_OVERRIDES = {
+    "docs/source/changes.rst": "CHANGELOG.md",
+}
+
+
+def _git(*args):
+    try:
+        result = subprocess.run(
+            ["git", *args], cwd=dirname, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return result.stdout.strip()
+
+
+_repo_root = _git("rev-parse", "--show-toplevel")
+_tracked_files = set((_git("-C", _repo_root, "ls-files") or "").splitlines()) if _repo_root else set()
+# On Read the Docs, link to history as of the commit being built; locally, use HEAD.
+_git_ref = os.environ.get("READTHEDOCS_GIT_COMMIT_HASH") or _git("rev-parse", "HEAD") or "master"
+
+
+def html_page_context_handler(app, pagename, templatename, context, doctree):
+    if not _repo_root or doctree is None:
+        return
+    try:
+        source_path = app.env.doc2path(pagename)
+    except Exception:
+        return
+    repo_path = os.path.relpath(os.path.abspath(source_path), _repo_root).replace(os.sep, "/")
+    repo_path = GENERATED_SOURCE_OVERRIDES.get(repo_path, repo_path)
+    if repo_path in _tracked_files:
+        context["source_history_url"] = f"{GITHUB_REPO_URL}/commits/{_git_ref}/{repo_path}"
+
+
 def setup(app):
     app.connect("builder-inited", builder_inited_handler)
+    app.connect("html-page-context", html_page_context_handler)
 
 
 # end: fun little hack
