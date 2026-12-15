@@ -1,0 +1,134 @@
+name: Publish dev build
+
+# Publishes a development build (e.g. 4.25.0.dev20261215143005) of any branch or pull request
+# to PyPI. See CONTRIBUTING.md, "Development builds".
+#
+# Run it from master and name the ref to build. The ref's code is built in a job
+# that has no publishing credentials. A second job, defined here on master,
+# checks the result is a pyquil .devN and nothing else, then uploads it.
+#
+# The `pypi-dev` environment only admits master. That, not anything in this
+# file, is what stops a branch from editing this workflow (or any other) and
+# running it to obtain upload credentials for a release.
+#
+# This file's name and the `pypi-dev` environment are both part of the PyPI
+# trusted publisher configuration. Renaming either stops dev publishing until
+# the publisher is updated:
+#   https://pypi.org/manage/project/pyquil/settings/publishing/
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, SHA, or refs/pull/<number>/head to build"
+        required: true
+        type: string
+      base-version:
+        description: "Optional MAJOR.MINOR.PATCH to build towards (e.g. 5.0.0); empty derives it from master"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: publish-dev-${{ inputs.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build ${{ inputs.ref }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.build.outputs.sha }}
+    steps:
+      # A courtesy, so the mistake fails here rather than at the environment.
+      - name: Require a run from master
+        if: github.ref != 'refs/heads/master'
+        run: |
+          echo "::error::run this workflow from master and name the ref to build in 'ref'"
+          exit 1
+
+      # master's tree: the version is derived by master's script from master's
+      # committed version, never by anything the branch supplies.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet packaging
+      - id: version
+        env:
+          BASE_VERSION: ${{ inputs.base-version }}
+        run: python scripts/ci.py dev-version --base "$BASE_VERSION"
+
+      # The ref's tree, built in place. Nothing it does here can publish: this
+      # job has no id-token permission and a read-only GITHUB_TOKEN.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          path: src
+          persist-credentials: false
+      - uses: snok/install-poetry@v1
+      - name: Build
+        id: build
+        working-directory: src
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "building $(git rev-parse HEAD) as $VERSION"
+          poetry version "$VERSION"
+          poetry build --no-interaction
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: src/dist
+          if-no-files-found: error
+
+  publish:
+    name: Publish ${{ needs.build.outputs.version }}
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi-dev
+    permissions:
+      id-token: write  # required for PyPI Trusted Publishing
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet packaging
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      # The files came from an unreviewed build. Only a pyquil .devN goes up.
+      - name: Verify the build is a pyquil development build
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: python scripts/ci.py verify-dev-dist dist "$VERSION"
+      - name: Publish
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+      - name: Summary
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          REF: ${{ inputs.ref }}
+          SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          {
+            echo "Published development build of \`$REF\` at ${SHA:0:7} ($SHA):"
+            echo
+            echo '```'
+            echo "pip install pyquil==$VERSION"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
