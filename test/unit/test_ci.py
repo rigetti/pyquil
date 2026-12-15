@@ -279,3 +279,115 @@ build-backend = "poetry.core.masonry.api"
     def test_the_result_is_still_valid_toml(self, root):
         ci.patch_grpc_web(root)
         self.parsed(root)  # raises if not
+
+
+class TestDevVersion:
+    def test_targets_the_next_minor_after_a_final_release(self, repo):
+        assert str(ci.dev_version("42")) == "4.19.0.dev42"
+
+    def test_targets_the_release_being_stabilised_during_an_rc(self, repo):
+        write_version("4.19.0rc2")
+        assert str(ci.dev_version("7")) == "4.19.0.dev7"
+
+    def test_a_committed_dev_version_is_refused(self, repo):
+        write_version("4.19.0.dev1")
+        with pytest.raises(ci.CIError, match="must never be committed"):
+            ci.dev_version("1")
+
+    def test_a_non_numeric_serial_is_refused(self, repo):
+        with pytest.raises(ci.CIError, match="not a well-formed"):
+            ci.dev_version("1a")
+
+    def test_the_serial_is_the_utc_time(self):
+        from datetime import datetime, timedelta, timezone
+
+        pacific = timezone(timedelta(hours=-8))
+        assert ci.dev_serial(datetime(2026, 12, 15, 6, 30, 5, tzinfo=pacific)) == "20261215143005"
+
+    def test_a_timestamp_serial_is_a_valid_dev_version(self, repo):
+        assert str(ci.dev_version("20261215143005")) == "4.19.0.dev20261215143005"
+
+    def test_a_base_version_overrides_the_derived_one(self, repo):
+        assert str(ci.dev_version("5", base="5.0.0")) == "5.0.0.dev5"
+
+    def test_an_empty_base_version_derives_one(self, repo):
+        assert str(ci.dev_version("5", base="")) == "4.19.0.dev5"
+
+    def test_a_base_version_may_be_a_patch(self, repo):
+        assert str(ci.dev_version("5", base="4.18.1")) == "4.18.1.dev5"
+
+    @pytest.mark.parametrize("base", ["4.18.0", "4.17.9", "3.0.0"])
+    def test_a_base_version_already_released_is_refused(self, repo, base):
+        with pytest.raises(ci.CIError, match="does not come after"):
+            ci.dev_version("5", base=base)
+
+    def test_a_base_version_may_be_the_final_of_an_rc_in_progress(self, repo):
+        write_version("4.19.0rc2")
+        assert str(ci.dev_version("5", base="4.19.0")) == "4.19.0.dev5"
+
+    def test_a_base_version_before_an_rc_in_progress_is_refused(self, repo):
+        write_version("4.19.0rc2")
+        with pytest.raises(ci.CIError, match="does not come after"):
+            ci.dev_version("5", base="4.18.5")
+
+    @pytest.mark.parametrize("base", ["5.0", "5.0.0rc1", "5.0.0.dev1", "v5.0.0", "5.0.0 ", "5.0.0+x"])
+    def test_a_base_version_that_is_not_major_minor_patch_is_refused(self, repo, base):
+        with pytest.raises(ci.CIError, match="plain MAJOR.MINOR.PATCH"):
+            ci.dev_version("5", base=base)
+
+
+def make_dist(dist: Path, version: str, *, name: str = "pyquil", file_version: str | None = None) -> None:
+    """A minimal sdist and wheel whose filenames say ``file_version`` and metadata says ``name`` ``version``."""
+    import io
+    import tarfile
+    import zipfile
+
+    file_version = file_version or version
+    dist.mkdir(exist_ok=True)
+    metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n".encode()
+    with zipfile.ZipFile(dist / f"pyquil-{file_version}-py3-none-any.whl", "w") as wheel:
+        wheel.writestr(f"pyquil-{file_version}.dist-info/METADATA", metadata)
+    with tarfile.open(dist / f"pyquil-{file_version}.tar.gz", "w:gz") as sdist:
+        info = tarfile.TarInfo(f"pyquil-{file_version}/PKG-INFO")
+        info.size = len(metadata)
+        sdist.addfile(info, io.BytesIO(metadata))
+
+
+class TestVerifyDevDist:
+    def test_a_dev_build_of_pyquil_passes(self, tmp_path):
+        make_dist(tmp_path / "dist", "4.25.0.dev3")
+        assert len(ci.verify_dev_dist(tmp_path / "dist", "4.25.0.dev3")) == 2
+
+    @pytest.mark.parametrize("version", ["4.25.0", "4.25.0rc1", "5.0.0.dev1+local", "4.25.dev1"])
+    def test_anything_but_a_dev_version_is_refused(self, tmp_path, version):
+        make_dist(tmp_path / "dist", version)
+        with pytest.raises(ci.CIError, match="as a development build"):
+            ci.verify_dev_dist(tmp_path / "dist", version)
+
+    def test_metadata_that_disagrees_with_the_filename_is_refused(self, tmp_path):
+        """A branch controls the build, so it could name a final release's files as a dev build."""
+        make_dist(tmp_path / "dist", "4.25.0", file_version="4.25.0.dev3")
+        with pytest.raises(ci.CIError, match="not pyquil 4.25.0.dev3"):
+            ci.verify_dev_dist(tmp_path / "dist", "4.25.0.dev3")
+
+    def test_another_package_is_refused(self, tmp_path):
+        make_dist(tmp_path / "dist", "4.25.0.dev3", name="pyquil-grpc-web")
+        with pytest.raises(ci.CIError, match="not pyquil"):
+            ci.verify_dev_dist(tmp_path / "dist", "4.25.0.dev3")
+
+    def test_an_extra_file_is_refused(self, tmp_path):
+        make_dist(tmp_path / "dist", "4.25.0.dev3")
+        (tmp_path / "dist" / "pyquil-4.25.0-py3-none-any.whl").write_bytes(b"")
+        with pytest.raises(ci.CIError, match="unexpected file"):
+            ci.verify_dev_dist(tmp_path / "dist", "4.25.0.dev3")
+
+    def test_a_missing_wheel_is_refused(self, tmp_path):
+        make_dist(tmp_path / "dist", "4.25.0.dev3")
+        (tmp_path / "dist" / "pyquil-4.25.0.dev3-py3-none-any.whl").unlink()
+        with pytest.raises(ci.CIError, match="expected"):
+            ci.verify_dev_dist(tmp_path / "dist", "4.25.0.dev3")
+
+    def test_an_empty_directory_is_refused(self, tmp_path):
+        (tmp_path / "dist").mkdir()
+        with pytest.raises(ci.CIError, match="no distributions"):
+            ci.verify_dev_dist(tmp_path / "dist", "4.25.0.dev3")

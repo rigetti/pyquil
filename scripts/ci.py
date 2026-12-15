@@ -21,6 +21,7 @@ import textwrap
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
@@ -30,6 +31,10 @@ CHANGELOG = Path("CHANGELOG.md")
 
 #: A released section, e.g. "## 4.18.0 (2026-08-19)".
 RELEASE_HEADING = re.compile(r"^##\s+(?P<version>\S+)\s+\((?P<date>\d{4}-\d{2}-\d{2})\)\s*$")
+
+#: A development build version, e.g. 4.25.0.dev42.  Deliberately narrow: it is
+#: the only shape publish-dev.yml will upload.
+DEV_VERSION = re.compile(r"\d+\.\d+\.\d+\.dev\d+")
 
 #: The section entries accumulate in between releases.
 UNRELEASED_HEADING = re.compile(r"^##\s+Unreleased\s*$", re.IGNORECASE)
@@ -319,6 +324,136 @@ def command_check_deprecations(_: argparse.Namespace) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# dev-version
+# --------------------------------------------------------------------------- #
+
+
+#: A base version supplied for a development build, e.g. 5.0.0.
+BASE_VERSION = re.compile(r"\d+\.\d+\.\d+")
+
+
+def dev_version(serial: str, base: str | None = None) -> Version:
+    """The version for a development build, numbered by ``serial``.
+
+    By default the build is aimed at what comes after master's committed version,
+    which is the last thing released: the release being stabilised if master is
+    mid-rc, and otherwise the next minor. ``base`` overrides that, e.g. 5.0.0 for
+    a branch carrying a breaking change, but it must still come after master's
+    last release.
+    """
+    current = committed_version()
+    if current.is_devrelease:
+        raise CIError(f"{current} is a development version and must never be committed")
+    if base:
+        if not BASE_VERSION.fullmatch(base):
+            raise CIError(f"base version {base!r} must be a plain MAJOR.MINOR.PATCH, e.g. 5.0.0")
+        # While master is on an rc, its final version is still to come and is a
+        # valid target; otherwise master's version is released and is not.
+        if Version(base) < Version(current.base_version) or (
+            not current.is_prerelease and Version(base) == current
+        ):
+            raise CIError(f"base version {base} does not come after master's version, {current}")
+    elif current.is_prerelease:
+        base = current.base_version
+    else:
+        base = f"{current.major}.{current.minor + 1}.0"
+    version = f"{base}.dev{serial}"
+    if not DEV_VERSION.fullmatch(version):
+        raise CIError(f"derived version {version!r} is not a well-formed development version")
+    return Version(version)
+
+
+def dev_serial(now: datetime) -> str:
+    """The serial for a development build made at ``now``: its UTC time, YYYYMMDDHHMMSS.
+
+    Always increasing, readable as a date, and independent of GitHub's run
+    counter. Two builds in the same second would share a version; the second
+    upload is then refused by PyPI, which never accepts a version twice.
+    """
+    return now.astimezone(timezone.utc).strftime("%Y%m%d%H%M%S")
+
+
+def command_dev_version(args: argparse.Namespace) -> None:
+    """Derive the version for a development build.
+
+    Invoked by: publish-dev.yml, job `build`, in a checkout of master.
+    Requires:   nothing.
+    Outputs:    version.
+
+    The serial is the current UTC time (see dev_serial). The base is derived
+    from master's version unless --base is given.
+    """
+    version = dev_version(dev_serial(datetime.now(timezone.utc)), args.base or None)
+    print(f"master is at {committed_version()}; building {version}")
+    emit(version=str(version))
+
+
+# --------------------------------------------------------------------------- #
+# verify-dev-dist
+# --------------------------------------------------------------------------- #
+
+
+def _dist_metadata(path: Path) -> str:
+    """The core metadata (PKG-INFO / METADATA) inside a built sdist or wheel."""
+    import tarfile  # noqa: PLC0415
+    import zipfile  # noqa: PLC0415
+
+    if path.name.endswith(".whl"):
+        with zipfile.ZipFile(path) as archive:
+            names = [n for n in archive.namelist() if re.fullmatch(r"[^/]+\.dist-info/METADATA", n)]
+            if len(names) != 1:
+                raise CIError(f"{path.name} does not contain exactly one .dist-info/METADATA")
+            return archive.read(names[0]).decode("utf-8")
+    with tarfile.open(path) as archive:
+        names = [n for n in archive.getnames() if re.fullmatch(r"[^/]+/PKG-INFO", n)]
+        if len(names) != 1:
+            raise CIError(f"{path.name} does not contain exactly one top-level PKG-INFO")
+        member = archive.extractfile(names[0])
+        if member is None:
+            raise CIError(f"{path.name}: PKG-INFO is not a regular file")
+        return member.read().decode("utf-8")
+
+
+def verify_dev_dist(dist: Path, version: str) -> list[Path]:
+    """Check that ``dist`` holds only pyquil distributions of dev ``version``.
+
+    The files were built from an unreviewed branch, in a job without publishing
+    credentials. This is what stops that job from handing the publish job
+    anything but a development build of pyquil.
+    """
+    if not DEV_VERSION.fullmatch(version):
+        raise CIError(f"refusing to publish {version!r} as a development build")
+    files = sorted(p for p in dist.iterdir()) if dist.is_dir() else []
+    if not files:
+        raise CIError(f"no distributions found in {dist}")
+    expected_sdist = f"pyquil-{version}.tar.gz"
+    wheel = re.compile(rf"pyquil-{re.escape(version)}-[^-]+-[^-]+-[^-]+\.whl")
+    if expected_sdist not in [p.name for p in files] or not any(wheel.fullmatch(p.name) for p in files):
+        raise CIError(f"expected {expected_sdist} and a pyquil {version} wheel in {dist}")
+    for path in files:
+        if not path.is_file() or not (path.name == expected_sdist or wheel.fullmatch(path.name)):
+            raise CIError(f"unexpected file in {dist}: {path.name}")
+        fields = dict(
+            line.split(": ", 1) for line in _dist_metadata(path).splitlines() if line.startswith(("Name: ", "Version: "))
+        )
+        if fields.get("Name", "").lower() != "pyquil" or fields.get("Version") != version:
+            raise CIError(f"{path.name} declares {fields.get('Name')} {fields.get('Version')}, not pyquil {version}")
+    return files
+
+
+def command_verify_dev_dist(args: argparse.Namespace) -> None:
+    """Check the built files are a pyquil dev build of the given version, and nothing else.
+
+    Invoked by: publish-dev.yml, job `publish`, in a checkout of master, before
+                the upload.
+    Requires:   nothing beyond the standard library.
+    Outputs:    none; exits non-zero if anything else is in the directory.
+    """
+    for path in verify_dev_dist(Path(args.dist), args.version):
+        print(f"ok: {path.name}")
+
+
+# --------------------------------------------------------------------------- #
 # patch-grpc-web
 # --------------------------------------------------------------------------- #
 
@@ -383,6 +518,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     for name, handler in (
         ("detect-release", command_detect_release),
+        ("dev-version", command_dev_version),
+        ("verify-dev-dist", command_verify_dev_dist),
         ("release-notes", command_release_notes),
         ("check-deprecations", command_check_deprecations),
         ("patch-grpc-web", command_patch_grpc_web),
@@ -402,6 +539,14 @@ def build_parser() -> argparse.ArgumentParser:
             )
         if name == "release-notes":
             subparser.add_argument("version", help="version to print notes for, without a leading v")
+        if name == "dev-version":
+            subparser.add_argument(
+                "--base",
+                help="MAJOR.MINOR.PATCH to build towards instead of deriving it from master; empty means derive",
+            )
+        if name == "verify-dev-dist":
+            subparser.add_argument("dist", help="directory holding the built distributions")
+            subparser.add_argument("version", help="the derived development version")
 
     return parser
 
