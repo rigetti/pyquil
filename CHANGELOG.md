@@ -13,6 +13,8 @@ for them, not how it was implemented.
 
 ## Unreleased
 
+## 4.24.0 (2026-12-15)
+
 ### Added
 
 - `LeakageSectorTrajectorySimulator` (experimental, `pyquil.simulation._simulator`): trajectories of
