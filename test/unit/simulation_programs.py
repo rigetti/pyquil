@@ -40,6 +40,7 @@ Three collections are exported:
 """
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 from pyquil.gates import CCNOT, CNOT, CPHASE, CSWAP, CZ, FSIM, MEASURE, RESET, RX, RY, RZ, SWAP, XY, H, I, S, T, X, Y, Z
@@ -295,7 +296,9 @@ def apply_trajectory_operations(operations, psi, key):
     tests and benchmarks holding placements with no simulator around them.
     """
     layout = _KrausStackLayout.from_operations(operations, psi.dims)
-    return _build_trajectory_kernel(layout)(layout.stack(operations), psi, key)
+    leaked = jnp.zeros((*psi.ensemble_size, 0), dtype=jnp.int32)
+    psi, _, outcomes = _build_trajectory_kernel(layout)(layout.stack(operations), psi, leaked, key)
+    return psi, outcomes
 
 
 def reverse_endianness(array, n_qubits):
