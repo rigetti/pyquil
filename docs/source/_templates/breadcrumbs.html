@@ -1,0 +1,18 @@
+{#- Extends the sphinx_rtd_theme breadcrumbs to add a "history" link (to the page's
+    git history on GitHub) next to "View page source". `source_history_url` is set in
+    conf.py only for pages whose source file is tracked in git. -#}
+{% extends "!breadcrumbs.html" %}
+
+{%- block breadcrumbs_aside %}
+  <li class="wy-breadcrumbs-aside">
+    {%- if hasdoc(pagename) %}
+      {%- if show_source and has_source and sourcename %}
+        <a href="{{ pathto('_sources/' + sourcename, true)|e }}" rel="nofollow">{{ _('View page source') }}</a>
+      {%- endif %}
+      {%- if source_history_url and not pagename.startswith('apidocs/') %}
+        {%- if show_source and has_source and sourcename %} | {% endif %}
+        <a href="{{ source_history_url|e }}" target="_blank" rel="noopener noreferrer">{{ _('history') }}</a>
+      {%- endif %}
+    {%- endif %}
+  </li>
+{%- endblock %}

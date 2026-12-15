@@ -70,3 +70,17 @@ reason = "bleach update requires python >= 3.10"
 [[IgnoredVulns]]
 id = "GHSA-6v7p-g79w-8964"
 reason = "requires dropping rpcq dependency"
+
+# soupsieve 2.10 - locked for python 3.11 via beautifulsoup4 (docs group)
+# Fixed in soupsieve 3.0.2+/4.x, which require python >=3.11.5; python 3.12 gets 4.1.4
+[[IgnoredVulns]]
+id = "GHSA-6655-6qjp-jx7x"
+reason = "soupsieve 2.10 only resolved for python 3.11 (docs group); fix requires python >=3.11.5"
+
+[[IgnoredVulns]]
+id = "GHSA-7g44-g9rc-x53w"
+reason = "soupsieve 2.10 only resolved for python 3.11 (docs group); fix requires python >=3.11.5"
+
+[[IgnoredVulns]]
+id = "GHSA-mmhr-3c5m-f64f"
+reason = "soupsieve 2.10 only resolved for python 3.11 (docs group); fix requires python >=3.11.5"
