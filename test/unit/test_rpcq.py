@@ -8,7 +8,6 @@ from pyquil.external.rpcq import (
     Supported1QGate,
     Supported2QGate,
     compiler_isa_to_target_quantum_processor,
-    make_edge_id,
 )
 
 
@@ -58,43 +57,10 @@ def test_edge_dead_serialization():
     assert edge.dict()["dead"] is True
 
 
-def test_compiler_isa_to_target_quantum_processor_does_not_warn():
-    """Test that converting a CompilerISA does not warn about a pyQuil deprecation."""
-    compiler_isa = CompilerISA(
-        qubits={
-            "0": Qubit(
-                id=0,
-                gates=[
-                    GateInfo(
-                        operator=Supported1QGate.RX,
-                        parameters=[0.0],
-                        arguments=[0],
-                        fidelity=1e0,
-                        duration=50,
-                    )
-                ],
-            )
-        },
-        edges={
-            make_edge_id(0, 1): Edge(
-                ids=[0, 1],
-                gates=[
-                    GateInfo(
-                        operator=Supported2QGate.CZ,
-                        parameters=[],
-                        arguments=["_", "_"],
-                        fidelity=0.89,
-                        duration=200,
-                    )
-                ],
-            )
-        },
-    )
-
+def test_compiler_isa_to_target_quantum_processor(aspen8_compiler_isa: CompilerISA):
+    """Test converting a CompilerISA does not emit DeprecationWarning and preserves data."""
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        target_quantum_processor = compiler_isa_to_target_quantum_processor(compiler_isa)
-
-    assert target_quantum_processor.isa["1Q"]["0"]["id"] == 0
-    assert target_quantum_processor.isa["2Q"][make_edge_id(0, 1)]["ids"] == [0, 1]
-    assert target_quantum_processor.specs == {}
+        warnings.simplefilter("error", DeprecationWarning)
+        target = compiler_isa_to_target_quantum_processor(aspen8_compiler_isa)
+    assert target.isa == aspen8_compiler_isa._dict(by_alias=True)
+    assert target.specs == {}
