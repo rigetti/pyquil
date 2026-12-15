@@ -64,10 +64,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Pushes the tag with GITHUB_TOKEN. The v* tag ruleset must not restrict
+      # creations (the Actions token cannot be a bypass actor); it restricts
+      # updates and deletions instead, so a published tag can never move.
       - uses: actions/checkout@v7
-        with:
-          # necessary for creating the git tag (see repository rulesets)
-          ssh-key: ${{ secrets.RELEASE_TAG_DEPLOY_KEY }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -223,7 +223,7 @@ jobs:
         virtualenvs-in-project: true
     - name: Patch package metadata for grpc-web
       run: |
-        pip install toml
+        pip install toml packaging
         python scripts/ci.py patch-grpc-web
     - name: Poetry Build
       run: |
