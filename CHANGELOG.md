@@ -13,6 +13,13 @@ for them, not how it was implemented.
 
 ## Unreleased
 
+### Fixes
+
+- `Program.get_qubit_indices()` and `Program.get_qubits()` include the literal qubits named in the
+  body of a `DEFCIRCUIT` the program invokes, so the experimental simulators now accept such a
+  circuit and size their register to include those qubits.
+  ([#1896](https://github.com/rigetti/pyquil/pull/1896))
+
 ### Documentation
 
 - The hosted docs at pyquil-docs.rigetti.com update again: every Read the Docs build since 4.17.0
