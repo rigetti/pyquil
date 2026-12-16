@@ -13,6 +13,11 @@ for them, not how it was implemented.
 
 ## Unreleased
 
+### Documentation
+
+- The hosted docs at pyquil-docs.rigetti.com update again: every Read the Docs build since 4.17.0
+  had failed, so the site still showed the 4.17.0 docs.
+
 ## 4.24.0 (2026-12-15)
 
 ### Added

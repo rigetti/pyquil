@@ -50,10 +50,13 @@ config: ## Write a default Forest config to ~/.forest_config
 coverage: ## Upload test coverage to Coveralls
 	coveralls
 
+# Read the Docs runs `make docs` too, with DOCS_BUILDDIR set to its output directory.
+DOCS_BUILDDIR ?= $(CURDIR)/docs/build
+
 .PHONY: docs
 docs: ## Build the HTML documentation
 	poetry install --with docs --extras latex
-	make -C docs clean html
+	poetry run $(MAKE) -C docs clean html BUILDDIR="$(DOCS_BUILDDIR)"
 
 .PHONY: doctest
 doctest: ## Run doctests in modules and documentation
