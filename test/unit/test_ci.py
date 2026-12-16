@@ -1,6 +1,7 @@
 """Tests for scripts/ci.py, the helpers the release workflows depend on."""
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -151,7 +152,7 @@ class TestReleaseNotes:
 
     def test_a_prerelease_section_of_another_version_is_fine(self):
         Path("CHANGELOG.md").write_text(
-            "## 4.19.0 (2026-09-24)\n\n- Entry.\n\n" "## 4.18.0rc1 (2026-08-01)\n\n- Belongs to the previous cycle.\n"
+            "## 4.19.0 (2026-09-24)\n\n- Entry.\n\n## 4.18.0rc1 (2026-08-01)\n\n- Belongs to the previous cycle.\n"
         )
         assert "Entry." in ci.release_notes(Version("4.19.0"))
 
@@ -391,3 +392,79 @@ class TestVerifyDevDist:
         (tmp_path / "dist").mkdir()
         with pytest.raises(ci.CIError, match="no distributions"):
             ci.verify_dev_dist(tmp_path / "dist", "4.25.0.dev3")
+
+
+class TestCheckDevVersion:
+    """publish-dev.yml re-checks the version the build run chose, with master's rules."""
+
+    from datetime import UTC, datetime
+
+    NOW = datetime(2026, 12, 15, 14, 30, 5, tzinfo=UTC)
+
+    def check(self, version: str, master: str = "4.24.0") -> None:
+        ci.check_dev_version(version, Version(master), self.NOW)
+
+    def test_a_derived_version_passes(self):
+        self.check("4.25.0.dev20261215143000")
+
+    def test_a_chosen_base_passes(self):
+        self.check("5.0.0.dev20261215143000")
+
+    def test_the_final_of_an_rc_in_progress_passes(self):
+        self.check("4.25.0.dev20261215143000", master="4.25.0rc1")
+
+    @pytest.mark.parametrize("version", ["4.24.0.dev20261215143000", "4.23.1.dev20261215143000"])
+    def test_a_released_base_is_refused(self, version):
+        with pytest.raises(ci.CIError, match="does not come after"):
+            self.check(version)
+
+    @pytest.mark.parametrize("version", ["4.25.0", "4.25.0rc1", "4.25.0.dev1+local"])
+    def test_anything_but_a_dev_version_is_refused(self, version):
+        with pytest.raises(ci.CIError, match="as a development build"):
+            self.check(version)
+
+    @pytest.mark.parametrize("serial", ["12", "20261332143000", "202612151430000"])
+    def test_a_serial_that_is_not_a_timestamp_is_refused(self, serial):
+        with pytest.raises(ci.CIError, match="not a YYYYMMDDHHMMSS timestamp"):
+            self.check(f"4.25.0.dev{serial}")
+
+    def test_a_little_clock_skew_is_tolerated(self):
+        self.check("4.25.0.dev20261215143500")
+
+    def test_a_serial_in_the_future_is_refused(self):
+        with pytest.raises(ci.CIError, match="in the future"):
+            self.check("4.25.0.dev20261216000000")
+
+
+class TestVerifyDevDistReadsTheVersion:
+    def test_the_version_defaults_to_the_sdists(self, tmp_path):
+        make_dist(tmp_path / "dist", "4.25.0.dev3")
+        assert ci.dist_version(tmp_path / "dist") == "4.25.0.dev3"
+        assert len(ci.verify_dev_dist(tmp_path / "dist")) == 2
+
+    def test_a_final_version_read_from_the_files_is_still_refused(self, tmp_path):
+        make_dist(tmp_path / "dist", "4.25.0")
+        with pytest.raises(ci.CIError, match="as a development build"):
+            ci.verify_dev_dist(tmp_path / "dist")
+
+    def test_two_sdists_are_refused(self, tmp_path):
+        make_dist(tmp_path / "dist", "4.25.0.dev3")
+        make_dist(tmp_path / "dist", "4.25.0.dev4")
+        with pytest.raises(ci.CIError, match="exactly one pyquil sdist"):
+            ci.verify_dev_dist(tmp_path / "dist")
+
+
+def test_verify_dev_dist_runs_without_packaging(tmp_path):
+    """The publish job installs nothing, so this command must need only the standard library."""
+    make_dist(tmp_path / "dist", "4.25.0.dev20261215143000")
+    blocker = tmp_path / "block" / "packaging"
+    blocker.mkdir(parents=True)
+    (blocker / "__init__.py").write_text("raise ImportError('packaging is not installed here')\n")
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "ci.py"), "verify-dev-dist", str(tmp_path / "dist")],
+        capture_output=True,
+        text=True,
+        env={"PYTHONPATH": str(tmp_path / "block"), "PATH": os.environ.get("PATH", "")},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "version=4.25.0.dev20261215143000" in result.stdout
