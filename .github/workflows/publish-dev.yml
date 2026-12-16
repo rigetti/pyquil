@@ -94,7 +94,7 @@ jobs:
     name: Publish ${{ needs.build.outputs.version }}
     needs: build
     runs-on: ubuntu-latest
-    environment: pypi-dev
+    environment: pypi
     permissions:
       id-token: write  # required for PyPI Trusted Publishing
       contents: read
