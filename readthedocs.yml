@@ -1,21 +1,16 @@
 version: 2
 
+# Read the Docs builds the docs with `make docs`, the target the required
+# "Build and test documentation" CI job runs, so a pull request that passes CI
+# builds here too. `build.commands` replaces Read the Docs' default steps (its
+# own virtualenv, its own Sphinx), which no CI job exercised: when Poetry 2
+# started installing outside that virtualenv, every build here failed for months
+# while CI stayed green.
 build:
   os: "ubuntu-22.04"
   tools:
     python: "3.11"
-  jobs:
-    post_create_environment:
-      # Install poetry
-      # https://python-poetry.org/docs/#installing-manually
-      # NOTE: keep version in sync with ./scripts/ci_install_deps
-      - pip install 'poetry==2.1.4'
-      # Tell poetry to not use a virtual environment
-      - poetry config virtualenvs.create false
-    post_install:
-      # Install dependencies with 'docs' dependency group
-      # https://python-poetry.org/docs/managing-dependencies/#dependency-groups
-      - poetry install --with docs --extras latex
-
-sphinx:
-  configuration: docs/source/conf.py
+  commands:
+    # NOTE: keep version in sync with ./scripts/ci_install_deps
+    - pip install 'poetry==2.1.4'
+    - make docs DOCS_BUILDDIR="$READTHEDOCS_OUTPUT"

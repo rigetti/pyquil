@@ -337,10 +337,12 @@ information.
 
 ### Building the Docs
 
-The [pyQuil docs](https://pyquil.readthedocs.io) build automatically as part of the CI pipeline.
-However, you can also build them locally to make sure that everything renders correctly. We use
-[Sphinx](http://www.sphinx-doc.org/en/master/) to build the documentation, and
-then host it on [Read the Docs](https://readthedocs.org/) (RTD).
+We use [Sphinx](http://www.sphinx-doc.org/en/master/) to build the documentation, and host it on
+[Read the Docs](https://readthedocs.org/) (RTD), which rebuilds the [pyQuil docs](https://pyquil.readthedocs.io)
+on each push to `master` and each release tag. RTD and the required "Build and test documentation"
+CI job both build with `make docs` (see [`readthedocs.yml`](readthedocs.yml)), so keep any change
+to how the docs build in that target rather than in either pipeline. You can also build the docs
+locally to make sure that everything renders correctly.
 
 Before you can build the docs locally, you must make sure to install `pandoc` via your favorite
 OS-level package manager (e.g. `brew`, `apt`, `yum`) in order to convert the [Changelog](CHANGELOG.md)
