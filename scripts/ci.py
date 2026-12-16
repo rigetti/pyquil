@@ -8,6 +8,11 @@ Commands that produce values for later workflow steps append ``name=value``
 lines to ``$GITHUB_OUTPUT`` and also print them, so a run's log shows what was
 decided.  Failures are reported with a ``::error::`` annotation and a non-zero
 exit, which surfaces on the run summary rather than only in the log.
+
+Only the standard library is imported at load time. ``packaging`` is imported
+by the commands that parse versions, and each command's "Requires" line says
+whether it needs it. That keeps ``verify-dev-dist`` runnable with no installs
+in the job that holds publishing credentials.
 """
 
 from __future__ import annotations
@@ -21,15 +26,22 @@ import textwrap
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from packaging.version import InvalidVersion, Version
+if TYPE_CHECKING:
+    from packaging.version import Version
 
 PYPROJECT = Path("pyproject.toml")
 CHANGELOG = Path("CHANGELOG.md")
 
 #: A released section, e.g. "## 4.18.0 (2026-08-19)".
 RELEASE_HEADING = re.compile(r"^##\s+(?P<version>\S+)\s+\((?P<date>\d{4}-\d{2}-\d{2})\)\s*$")
+
+#: A development build version, e.g. 4.25.0.dev42.  Deliberately narrow: it is
+#: the only shape publish-dev.yml will upload.
+DEV_VERSION = re.compile(r"\d+\.\d+\.\d+\.dev\d+")
 
 #: The section entries accumulate in between releases.
 UNRELEASED_HEADING = re.compile(r"^##\s+Unreleased\s*$", re.IGNORECASE)
@@ -69,6 +81,8 @@ def emit(**outputs: object) -> None:
 
 def parse_version(raw_pyproject_toml: bytes | str) -> Version:
     """The version declared in the given pyproject.toml contents."""
+    from packaging.version import InvalidVersion, Version  # noqa: PLC0415  (see module docstring)
+
     text = raw_pyproject_toml.decode("utf-8") if isinstance(raw_pyproject_toml, bytes) else raw_pyproject_toml
     data = tomllib.loads(text)
     declared = data.get("project", {}).get("version") or data.get("tool", {}).get("poetry", {}).get("version")
@@ -80,11 +94,11 @@ def parse_version(raw_pyproject_toml: bytes | str) -> Version:
         raise CIError(f"{declared!r} in {PYPROJECT} is not a valid PEP 440 version") from error
 
 
-def committed_version() -> Version:
-    """The version in the working tree's pyproject.toml."""
-    if not PYPROJECT.is_file():
-        raise CIError(f"{PYPROJECT} not found; run this from the repository root")
-    return parse_version(PYPROJECT.read_bytes())
+def committed_version(pyproject: Path = PYPROJECT) -> Version:
+    """The version in ``pyproject`` (by default, the working tree's pyproject.toml)."""
+    if not pyproject.is_file():
+        raise CIError(f"{pyproject} not found; run this from the repository root")
+    return parse_version(pyproject.read_bytes())
 
 
 def release_exists(version: Version) -> bool:
@@ -141,7 +155,7 @@ def command_detect_release(args: argparse.Namespace) -> None:
     """Decide which version to release, if any.
 
     Invoked by: publish.yml, job `version`.
-    Requires:   $GH_TOKEN, to ask whether the release already exists.
+    Requires:   $GH_TOKEN, to ask whether the release already exists; `packaging`.
     Outputs:    is-release (true/false), version, is-prerelease (true/false).
 
     With no argument, releases the version in pyproject.toml when it has no
@@ -149,6 +163,8 @@ def command_detect_release(args: argparse.Namespace) -> None:
     part way is finished by the next push. With --version, takes that version at
     face value, for re-publishing a release that already exists.
     """
+    from packaging.version import InvalidVersion, Version  # noqa: PLC0415  (see module docstring)
+
     if args.version:
         try:
             version = Version(args.version)
@@ -194,6 +210,8 @@ def changelog_sections(lines: list[str]) -> list[tuple[str | None, list[str]]]:
 
 def prerelease_sections(sections: list[tuple[str | None, list[str]]], version: Version) -> list[str]:
     """Headings for prereleases of a final version, e.g. 4.19.0rc1 under 4.19.0."""
+    from packaging.version import InvalidVersion, Version  # noqa: PLC0415  (see module docstring)
+
     found = []
     for declared, _ in sections:
         if declared is None:
@@ -209,6 +227,8 @@ def prerelease_sections(sections: list[tuple[str | None, list[str]]], version: V
 
 def release_notes(version: Version) -> str:
     """The changelog body to publish as the release notes for a version."""
+    from packaging.version import InvalidVersion, Version  # noqa: PLC0415  (see module docstring)
+
     if not CHANGELOG.is_file():
         raise CIError(f"{CHANGELOG} not found; run this from the repository root")
 
@@ -257,15 +277,17 @@ def release_notes(version: Version) -> str:
 def command_release_notes(args: argparse.Namespace) -> None:
     """Print the CHANGELOG.md section to publish as a release's notes.
 
-    Invoked by: release.yml, job `tag-release`, piped to `gh release create
-                --notes-file`.
-    Requires:   the version as an argument, without a leading v.
+    Invoked by: publish.yml, job `tag`, written to the notes file for `gh release
+                create --notes-file`.
+    Requires:   the version as an argument, without a leading v; `packaging`.
     Outputs:    the notes on stdout.
 
     Fails when the section is missing, so that a release pull request which
     forgot to rename "## Unreleased" stops the release instead of publishing
     empty notes against an irreversible PyPI upload.
     """
+    from packaging.version import InvalidVersion, Version  # noqa: PLC0415  (see module docstring)
+
     try:
         version = Version(args.version)
     except InvalidVersion as error:
@@ -319,6 +341,206 @@ def command_check_deprecations(_: argparse.Namespace) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# dev-version
+# --------------------------------------------------------------------------- #
+
+
+#: A base version supplied for a development build, e.g. 5.0.0.
+BASE_VERSION = re.compile(r"\d+\.\d+\.\d+")
+
+#: The serial of a development build: its UTC build time, YYYYMMDDHHMMSS.
+SERIAL_FORMAT = "%Y%m%d%H%M%S"
+
+#: How far in the future a build's timestamp may be, for clock skew between runners.
+SERIAL_SKEW_SECONDS = 600
+
+
+def check_base(base: str, current: Version) -> None:
+    """Refuse a dev build base that master has already released.
+
+    While master is on an rc, its final version is still to come and is a valid
+    target; otherwise master's version is released and is not.
+    """
+    from packaging.version import Version  # noqa: PLC0415  (see module docstring)
+
+    if not BASE_VERSION.fullmatch(base):
+        raise CIError(f"base version {base!r} must be a plain MAJOR.MINOR.PATCH, e.g. 5.0.0")
+    if Version(base) < Version(current.base_version) or (not current.is_prerelease and Version(base) == current):
+        raise CIError(f"base version {base} does not come after master's version, {current}")
+
+
+def dev_version(serial: str, base: str | None = None, current: Version | None = None) -> Version:
+    """The version for a development build, numbered by ``serial``.
+
+    By default the build is aimed at what comes after master's version
+    (``current``, read from pyproject.toml if not given), which is the last
+    thing released: the release being stabilised if master is mid-rc, and
+    otherwise the next minor. ``base`` overrides that, e.g. 5.0.0 for a branch
+    carrying a breaking change, but it must still come after master's last
+    release.
+    """
+    from packaging.version import Version  # noqa: PLC0415  (see module docstring)
+
+    current = current or committed_version()
+    if current.is_devrelease:
+        raise CIError(f"{current} is a development version and must never be committed")
+    if base:
+        check_base(base, current)
+    elif current.is_prerelease:
+        base = current.base_version
+    else:
+        base = f"{current.major}.{current.minor + 1}.0"
+    version = f"{base}.dev{serial}"
+    if not DEV_VERSION.fullmatch(version):
+        raise CIError(f"derived version {version!r} is not a well-formed development version")
+    return Version(version)
+
+
+def dev_serial(now: datetime) -> str:
+    """The serial for a development build made at ``now``: its UTC time, YYYYMMDDHHMMSS.
+
+    Always increasing, readable as a date, and independent of GitHub's run
+    counter. Two builds in the same second would share a version; the second
+    upload is then refused by PyPI, which never accepts a version twice.
+    """
+    return now.astimezone(UTC).strftime(SERIAL_FORMAT)
+
+
+def command_dev_version(args: argparse.Namespace) -> None:
+    """Derive the version for a development build.
+
+    Invoked by: build-dev.yml, job `build`, with --pyproject naming master's
+                pyproject.toml.
+    Requires:   `packaging`.
+    Outputs:    version.
+
+    The serial is the current UTC time (see dev_serial). The base is derived
+    from master's version unless --base is given.
+    """
+    current = committed_version(Path(args.pyproject))
+    version = dev_version(dev_serial(datetime.now(UTC)), args.base or None, current)
+    print(f"master is at {current}; building {version}")
+    emit(version=str(version))
+
+
+# --------------------------------------------------------------------------- #
+# check-dev-version
+# --------------------------------------------------------------------------- #
+
+
+def check_dev_version(version: str, current: Version, now: datetime) -> None:
+    """Check a dev build's version follows the rules dev-version applies.
+
+    The version was chosen in the build run, by the branch's own copy of this
+    script, so publish-dev.yml re-checks it here with master's: a .devN of a
+    base master has not released, numbered by a timestamp that is not in the
+    future.
+    """
+    if not DEV_VERSION.fullmatch(version):
+        raise CIError(f"refusing to publish {version!r} as a development build")
+    base, serial = version.split(".dev")
+    check_base(base, current)
+    try:
+        built = datetime.strptime(serial, SERIAL_FORMAT).replace(tzinfo=UTC)
+    except ValueError as error:
+        raise CIError(f"{version}: the dev serial {serial} is not a YYYYMMDDHHMMSS timestamp") from error
+    if (built - now).total_seconds() > SERIAL_SKEW_SECONDS:
+        raise CIError(f"{version}: the dev serial {serial} is in the future")
+
+
+def command_check_dev_version(args: argparse.Namespace) -> None:
+    """Check a dev build's version against master's version.
+
+    Invoked by: publish-dev.yml, job `verify`, in a checkout of master.
+    Requires:   `packaging`.
+    Outputs:    none; exits non-zero if the version breaks the rules.
+    """
+    current = committed_version()
+    check_dev_version(args.version, current, datetime.now(UTC))
+    print(f"ok: {args.version} follows master's {current}")
+
+
+# --------------------------------------------------------------------------- #
+# verify-dev-dist
+# --------------------------------------------------------------------------- #
+
+
+def _dist_metadata(path: Path) -> str:
+    """The core metadata (PKG-INFO / METADATA) inside a built sdist or wheel."""
+    import tarfile  # noqa: PLC0415
+    import zipfile  # noqa: PLC0415
+
+    if path.name.endswith(".whl"):
+        with zipfile.ZipFile(path) as archive:
+            names = [n for n in archive.namelist() if re.fullmatch(r"[^/]+\.dist-info/METADATA", n)]
+            if len(names) != 1:
+                raise CIError(f"{path.name} does not contain exactly one .dist-info/METADATA")
+            return archive.read(names[0]).decode("utf-8")
+    with tarfile.open(path) as archive:
+        names = [n for n in archive.getnames() if re.fullmatch(r"[^/]+/PKG-INFO", n)]
+        if len(names) != 1:
+            raise CIError(f"{path.name} does not contain exactly one top-level PKG-INFO")
+        member = archive.extractfile(names[0])
+        if member is None:
+            raise CIError(f"{path.name}: PKG-INFO is not a regular file")
+        return member.read().decode("utf-8")
+
+
+def dist_version(dist: Path) -> str:
+    """The version in the name of the one sdist in ``dist``."""
+    sdists = [p.name for p in dist.glob("pyquil-*.tar.gz")] if dist.is_dir() else []
+    if len(sdists) != 1:
+        raise CIError(f"expected exactly one pyquil sdist in {dist}, found {len(sdists)}")
+    return sdists[0].removeprefix("pyquil-").removesuffix(".tar.gz")
+
+
+def verify_dev_dist(dist: Path, version: str | None = None) -> list[Path]:
+    """Check that ``dist`` holds only pyquil distributions of dev ``version``.
+
+    ``version`` defaults to the one the sdist's name gives. The files were built
+    in another run, from a branch, and this is what stops that run from handing
+    the publish job anything but a development build of pyquil.
+    """
+    version = version or dist_version(dist)
+    if not DEV_VERSION.fullmatch(version):
+        raise CIError(f"refusing to publish {version!r} as a development build")
+    files = sorted(p for p in dist.iterdir()) if dist.is_dir() else []
+    if not files:
+        raise CIError(f"no distributions found in {dist}")
+    expected_sdist = f"pyquil-{version}.tar.gz"
+    wheel = re.compile(rf"pyquil-{re.escape(version)}-[^-]+-[^-]+-[^-]+\.whl")
+    if expected_sdist not in [p.name for p in files] or not any(wheel.fullmatch(p.name) for p in files):
+        raise CIError(f"expected {expected_sdist} and a pyquil {version} wheel in {dist}")
+    for path in files:
+        if not path.is_file() or not (path.name == expected_sdist or wheel.fullmatch(path.name)):
+            raise CIError(f"unexpected file in {dist}: {path.name}")
+        fields = dict(
+            line.split(": ", 1)
+            for line in _dist_metadata(path).splitlines()
+            if line.startswith(("Name: ", "Version: "))
+        )
+        if fields.get("Name", "").lower() != "pyquil" or fields.get("Version") != version:
+            raise CIError(f"{path.name} declares {fields.get('Name')} {fields.get('Version')}, not pyquil {version}")
+    return files
+
+
+def command_verify_dev_dist(args: argparse.Namespace) -> None:
+    """Check the built files are a pyquil dev build, and nothing else.
+
+    Invoked by: publish-dev.yml, jobs `verify` (no version given: it is read
+                from the files) and `publish` (the version `verify` found,
+                just before the upload).
+    Requires:   the standard library only, so the publish job installs nothing.
+    Outputs:    version.
+    """
+    dist = Path(args.dist)
+    version = args.version or dist_version(dist)
+    for path in verify_dev_dist(dist, version):
+        print(f"ok: {path.name}")
+    emit(version=version)
+
+
+# --------------------------------------------------------------------------- #
 # patch-grpc-web
 # --------------------------------------------------------------------------- #
 
@@ -353,7 +575,7 @@ def patch_grpc_web(root: Path) -> None:
 def command_patch_grpc_web(_: argparse.Namespace) -> None:
     """Rewrite pyproject.toml in place to build the pyquil-grpc-web variant.
 
-    Invoked by: publish.yml, job `build-publish-grpc-web`, before the build.
+    Invoked by: publish.yml, job `build-grpc-web`, before the build.
     Requires:   the `toml` package, which publish.yml pip-installs for this step.
                 It is deliberately not a project dependency: that runner installs
                 no project dependencies, so the workflow must provide it either
@@ -383,6 +605,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     for name, handler in (
         ("detect-release", command_detect_release),
+        ("dev-version", command_dev_version),
+        ("check-dev-version", command_check_dev_version),
+        ("verify-dev-dist", command_verify_dev_dist),
         ("release-notes", command_release_notes),
         ("check-deprecations", command_check_deprecations),
         ("patch-grpc-web", command_patch_grpc_web),
@@ -402,6 +627,21 @@ def build_parser() -> argparse.ArgumentParser:
             )
         if name == "release-notes":
             subparser.add_argument("version", help="version to print notes for, without a leading v")
+        if name == "dev-version":
+            subparser.add_argument(
+                "--base",
+                help="MAJOR.MINOR.PATCH to build towards instead of deriving it from master; empty means derive",
+            )
+            subparser.add_argument(
+                "--pyproject",
+                default=str(PYPROJECT),
+                help="master's pyproject.toml, to derive the version from (default: ./pyproject.toml)",
+            )
+        if name == "check-dev-version":
+            subparser.add_argument("version", help="the development version to check")
+        if name == "verify-dev-dist":
+            subparser.add_argument("dist", help="directory holding the built distributions")
+            subparser.add_argument("version", nargs="?", help="the expected version; default: read from the sdist")
 
     return parser
 

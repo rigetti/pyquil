@@ -1,0 +1,127 @@
+name: Build dev
+
+# Builds a development build (e.g. 4.25.0.dev20261215143005) of a pull request's
+# head commit, for publish-dev.yml to publish. See CONTRIBUTING.md,
+# "Development builds".
+#
+# Every push to a pull request queues this, and it waits at the `dev-build`
+# environment: GitHub's nearest equivalent to a manual job. Approving it (Review
+# deployments -> dev-build) builds the commit that run was queued for, even if
+# the branch has moved on since. A newer push cancels the older waiting run.
+#
+# This run executes the branch's code, so it holds no publishing credentials,
+# and it runs on the pull request's ref, so any cache it could write is scoped
+# to that pull request rather than to master. Its id-token only signs the
+# build's provenance: PyPI rejects it, because every pyquil trusted publisher
+# requires the master-only `pypi` environment.
+#
+# When it succeeds, publish-dev.yml, on master, checks the build and publishes it.
+# That workflow matches this one by name and by path: renaming or moving either
+# stops dev publishing.
+
+on:
+  pull_request:
+    branches: [master]
+
+concurrency:
+  group: build-dev-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build ${{ github.event.pull_request.head.sha }}
+    # Pull requests from forks cannot be signed or published from here; push
+    # the commit to a branch in this repository instead. Dependabot's never
+    # need a dev build.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    environment: dev-build
+    permissions:
+      contents: read
+      pull-requests: read  # to read the dev-base label when the build starts
+      id-token: write      # to sign the provenance attestation
+      attestations: write  # to store it
+    steps:
+      # The pull request's head as of this push, not the merge commit GitHub
+      # would otherwise check out, and not whatever the branch points to now.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      # Only master's pyproject.toml, to derive the version from. Removed before
+      # the build so that it cannot end up in the sdist.
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          path: .master
+          sparse-checkout: pyproject.toml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet packaging
+
+      # Labels are read now, after approval, so one added while the run waited
+      # still counts.
+      - name: Read the dev-base label
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          bases=$(gh pr view "$PR" --repo "$REPO" --json labels --jq '.labels[].name | select(startswith("dev-base:")) | ltrimstr("dev-base:")')
+          if [ "$(printf '%s' "$bases" | grep -c .)" -gt 1 ]; then
+            echo "::error::more than one dev-base: label on this pull request: $(echo $bases)"
+            exit 1
+          fi
+          echo "base=$bases" >> "$GITHUB_OUTPUT"
+      # publish-dev.yml re-checks this version with master's rules before uploading.
+      - id: version
+        env:
+          BASE_VERSION: ${{ steps.base.outputs.base }}
+        run: |
+          python scripts/ci.py dev-version --pyproject .master/pyproject.toml --base "$BASE_VERSION"
+          rm -rf .master
+
+      - uses: snok/install-poetry@v1
+      - name: Build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          poetry version "$VERSION"
+          poetry build --no-interaction
+
+      # Signed with this run's identity: build-dev.yml at the pull request and
+      # commit built. `gh attestation verify <file> --repo rigetti/pyquil` checks it.
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+      - name: Next step
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          PUBLISH_URL: ${{ github.server_url }}/${{ github.repository }}/actions/workflows/publish-dev.yml
+          DOCS_URL: ${{ github.server_url }}/${{ github.repository }}/blob/master/CONTRIBUTING.md#development-builds
+        run: |
+          echo "::notice title=Built pyquil $VERSION::Approve the upload in Publish dev build: $PUBLISH_URL"
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ### Built pyquil $VERSION from \`${SHA:0:7}\`
+
+          **Next: publish it.** When this run finishes, [Publish dev build]($PUBLISH_URL) starts on
+          \`master\` and waits for approval. Open the run whose job reads
+          "Publish pyquil $VERSION from $SHA", then **Review deployments → pypi → Approve and deploy**.
+
+          Details: [CONTRIBUTING.md, "Development builds"]($DOCS_URL).
+          EOF
