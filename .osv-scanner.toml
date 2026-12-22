@@ -1,75 +1,17 @@
-# See https://github.com/rigetti/pyquil/issues/1852
-# pillow 11.3.0 - locked for python <3.11 via matplotlib (docs extra)
-# Fixed in pillow 12.x which requires python >=3.10
+# docutils 0.18.1 - docs group only, not shipped to users
+# Fixed in docutils 0.23.1, but only Sphinx 9.2 (python >=3.13) allows docutils 0.23
 [[IgnoredVulns]]
-id = "GHSA-5xmw-vc9v-4wf2"
-reason = "pillow 11.3.0 only resolved for python <3.11 (docs extra); fix requires dropping python 3.9 support"
+id = "GHSA-c3cf-rq9c-2hg9"
+reason = "docutils is docs-only; fix (0.23.1) requires Sphinx 9.2 which requires python >=3.13"
 
 [[IgnoredVulns]]
-id = "GHSA-cfh3-3jmp-rvhc"
-reason = "pillow 11.3.0 only resolved for python <3.11 (docs extra); fix requires dropping python 3.9 support"
+id = "GHSA-v94f-35v7-v735"
+reason = "docutils is docs-only; fix (0.23.1) requires Sphinx 9.2 which requires python >=3.13"
 
+# pillow 13.0.0 - docs group only (via matplotlib); no fixed release exists yet
 [[IgnoredVulns]]
-id = "GHSA-pwv6-vv43-88gr"
-reason = "pillow 11.3.0 only resolved for python <3.11 (docs extra); fix requires dropping python 3.9 support"
-
-[[IgnoredVulns]]
-id = "GHSA-r73j-pqj5-w3x7"
-reason = "pillow 11.3.0 only resolved for python <3.11 (docs extra); fix requires dropping python 3.9 support"
-
-[[IgnoredVulns]]
-id = "GHSA-whj4-6x5x-4v2j"
-reason = "pillow 11.3.0 only resolved for python <3.11 (docs extra); fix requires dropping python 3.9 support"
-
-[[IgnoredVulns]]
-id = "PYSEC-2026-165"
-reason = "pillow 11.3.0 only resolved for python <3.11 (docs extra); fix requires dropping python 3.9 support"
-
-[[IgnoredVulns]]
-id = "GHSA-wjx4-4jcj-g98j"
-reason = "pillow 11.3.0 only resolved for python <3.11 (docs extra); fix requires dropping python 3.9 support"
-
-# pytest 8.4.2 - dev dependency only, not shipped to users
-# Fixed in pytest 9.x but requires bumping pytest-benchmark and other plugins
-[[IgnoredVulns]]
-id = "GHSA-6w46-j5rx-g56g"
-reason = "pytest is a dev dependency only; fix requires bumping to pytest ^9 and updating plugins"
-
-# requests 2.32.5 - locked for python <3.11 via sphinx (docs extra)
-# Fixed in requests 2.34.x which requires python >=3.10
-[[IgnoredVulns]]
-id = "GHSA-gc5v-m9x4-r6x2"
-reason = "requests 2.32.5 only resolved for python <3.11 (docs extra); fix requires dropping python 3.9 support"
-
-# urllib3 2.6.3 - locked for python <3.11 via sphinx/requests (docs extra)
-# Fixed in urllib3 2.7.x which requires python >=3.10
-[[IgnoredVulns]]
-id = "PYSEC-2026-142"
-reason = "urllib3 2.6.3 only resolved for python <3.11 (docs extra); fix requires dropping python 3.9 support"
-
-[[IgnoredVulns]]
-id = "GHSA-mf9v-mfxr-j63j"
-reason = "urllib3 2.6.3 only resolved for python <3.11 (docs extra); fix requires dropping python 3.9 support"
-
-[[IgnoredVulns]]
-id = "PYSEC-2026-141"
-reason = "urllib3 2.6.3 only resolved for python <3.11 (docs extra); fix requires dropping python 3.9 support"
-
-[[IgnoredVulns]]
-id = "GHSA-qccp-gfcp-xxvc"
-reason = "urllib3 2.6.3 only resolved for python <3.11 (docs extra); fix requires dropping python 3.9 support"
-
-[[IgnoredVulns]]
-id = "GHSA-8rfp-98v4-mmr6"
-reason = "bleach update requires python >= 3.10"
-
-[[IgnoredVulns]]
-id = "GHSA-gj48-438w-jh9v"
-reason = "bleach update requires python >= 3.10"
-
-[[IgnoredVulns]]
-id = "GHSA-6v7p-g79w-8964"
-reason = "requires dropping rpcq dependency"
+id = "GHSA-rr9w-vmjp-9cg9"
+reason = "pillow is docs-only (via matplotlib); no patched release available as of 13.0.0"
 
 # soupsieve 2.10 - locked for python 3.11 via beautifulsoup4 (docs group)
 # Fixed in soupsieve 3.0.2+/4.x, which require python >=3.11.5; python 3.12 gets 4.1.4
