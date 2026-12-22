@@ -502,6 +502,66 @@ described above with three exceptions:
 * **Leave `PENDING_DEPRECATION_RELEASE` in place.** Only the pull request that ships the final
   release replaces it with the version.
 
+#### Development builds
+
+A development build publishes a pull request's head commit to PyPI, so it can be installed
+and tried before merge. It is meant for code that has already been reviewed: the person
+approving the upload is approving that commit. Anyone with write access to the repository
+can start one.
+
+1. **Build it.** Every push to a pull request queues a **Build dev** run, which waits for
+   approval. In the pull request's checks, open **Build dev**, then **Review deployments →
+   dev-build → Approve and deploy**. It builds the commit that run was queued for, even if
+   the branch has moved since; a newer push cancels the older waiting run.
+
+   Optionally, before approving, add a label `dev-base:MAJOR.MINOR.PATCH` to the pull request
+   for the release it is heading towards, e.g. `dev-base:5.0.0` for a breaking change or
+   `dev-base:4.24.1` for a fix. It must come after `master`'s latest release. Without one,
+   the base is derived (see below).
+
+2. **Approve the PyPI upload.** When the build succeeds, **Publish dev build** starts on its
+   own on `master` and waits at the `pypi` environment; the build's summary links to it. The
+   waiting job is named after the version and the commit, e.g. "Publish pyquil
+   4.25.0.dev20261215143005 from 1a2b3c4…": check that the commit is the one that was reviewed,
+   then **Review deployments → pypi → Approve and deploy**.
+
+3. **Install it.** The publish run's summary shows the `pip install` line, e.g.
+   `pip install pyquil==4.25.0.dev20261215143005`. Share that with whoever is testing the
+   change.
+
+Pull requests from forks don't get a **Build dev** run: push the commit to a branch in this
+repository and open a pull request from that. A branch that predates `build-dev.yml` needs to
+merge or rebase onto `master` first.
+
+Notes and considerations:
+
+* The version is `<base>.dev<UTC timestamp>`, e.g. `4.25.0.dev20261215143005` for a build at
+  14:30:05 UTC on 2026-12-15. Unless **base-version** is set, the base is the next minor after
+  `master`'s version (or, while `master` is on a release candidate, the release being
+  stabilised). The branch's own `pyproject.toml` version is ignored, so don't bump it. A
+  version can't carry the commit SHA (PEP 440 allows only digits after `.dev`, and PyPI
+  refuses `+local` labels), so the job names and run summaries record it instead.
+* Only `pyquil` is published: no `pyquil-grpc-web`, no Docker image, no tag, no GitHub release,
+  and nothing is committed to any branch.
+* **Development builds are prereleases.** `pip install pyquil` never installs one, but
+  `pip install --pre pyquil` installs the newest prerelease of any kind, and that is often
+  a development build: `4.25.0.dev…` outranks `4.24.0`, and a build with base `5.0.0` outranks
+  every 4.x release. Anyone installing with `--pre` should expect untested code from an
+  unmerged branch. To get a release candidate specifically, ask for it by version, e.g.
+  `pip install pyquil==4.25.0rc1`.
+* A published build can't be replaced. To pick up new commits, build again; the new build
+  gets a new timestamp.
+* The two workflows are split so that the branch's code never runs where credentials do.
+  **Build dev** runs on the pull request, with no publishing credentials, and anything it
+  caches stays scoped to that pull request. **Publish dev build** runs only `master`'s code: it downloads
+  the build's files, refuses anything but a `pyquil` `.devN` of a version `master` hasn't
+  released, and uploads. Its credentials come from the `pypi` environment, which admits
+  only `master`.
+* **Provenance.** The build run attests the files it built, signed with the identity of
+  `build-dev.yml` at that pull request and commit. Check a file with
+  `gh attestation verify <file> --repo rigetti/pyquil`. The upload itself carries no PyPI
+  attestation, because one made by the publish run would name `master` as the source.
+
 #### When something goes wrong
 
 A release is done once its **GitHub release** exists. Until then every push to `master`

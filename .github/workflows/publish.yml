@@ -31,10 +31,16 @@ concurrency:
   group: release-master
   cancel-in-progress: false
 
+# Each job asks for what it needs. Only the two publish jobs, under the `pypi`
+# environment, hold id-token; they build nothing and install nothing.
+permissions: {}
+
 jobs:
   version:
     name: Resolve version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       version:       ${{ steps.resolve.outputs.version }}
       is-release:    ${{ steps.resolve.outputs.is-release }}
@@ -64,10 +70,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Pushes the tag with GITHUB_TOKEN. The v* tag ruleset must not restrict
+      # creations (the Actions token cannot be a bypass actor); it restricts
+      # updates and deletions instead, so a published tag can never move.
       - uses: actions/checkout@v7
-        with:
-          # necessary for creating the git tag (see repository rulesets)
-          ssh-key: ${{ secrets.RELEASE_TAG_DEPLOY_KEY }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -121,19 +127,18 @@ jobs:
               $([ "$PRERELEASE" = "true" ] && echo --prerelease)
           fi
 
-  build-publish:
-    name: Build and Publish
+  build:
+    name: Build
     needs: [version, tag]
     runs-on: ubuntu-latest
-    environment: pypi
     permissions:
-      id-token: write  # required for PyPI Trusted Publishing
       contents: read
     steps:
     - uses: actions/checkout@v7
       with:
         ref: v${{ needs.version.outputs.version }}
         fetch-depth: 0
+        persist-credentials: false
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12'
@@ -179,13 +184,11 @@ jobs:
     - name: "Build"
       run: |
         poetry build --no-interaction
-    - name: "Publish"
-      uses: pypa/gh-action-pypi-publish@release/v1
+    - uses: actions/upload-artifact@v4
       with:
-        # A version already on the index is not an error: it means an earlier
-        # attempt got this far. Without this, re-running to fix the half that
-        # failed would fail on the half that succeeded.
-        skip-existing: true
+        name: dist-pyquil
+        path: dist
+        if-no-files-found: error
 
     - id: publish
       name: "Compute image tags"
@@ -202,19 +205,38 @@ jobs:
       PYQUIL_TAG_LATEST: ${{ steps.publish.outputs.PYQUIL_TAG_LATEST }}
       PYQUIL_TAG_RC: ${{ steps.publish.outputs.PYQUIL_TAG_RC }}
 
-  build-publish-grpc-web:
-    name: Build and Publish (pyquil-grpc-web)
-    needs: [version, tag]
-    if: ${{ github.event_name == 'push' || inputs.publish-grpc-web }}
+  publish:
+    name: Publish
+    needs: build
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
-      id-token: write
+      id-token: write  # required for PyPI Trusted Publishing
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: dist-pyquil
+        path: dist
+    - name: "Publish"
+      uses: pypa/gh-action-pypi-publish@release/v1
+      with:
+        # A version already on the index is not an error: it means an earlier
+        # attempt got this far. Without this, re-running to fix the half that
+        # failed would fail on the half that succeeded.
+        skip-existing: true
+
+  build-grpc-web:
+    name: Build (pyquil-grpc-web)
+    needs: [version, tag]
+    if: ${{ github.event_name == 'push' || inputs.publish-grpc-web }}
+    runs-on: ubuntu-latest
+    permissions:
       contents: read
     steps:
     - uses: actions/checkout@v7
       with:
         ref: v${{ needs.version.outputs.version }}
+        persist-credentials: false
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12'
@@ -228,10 +250,23 @@ jobs:
     - name: Poetry Build
       run: |
         poetry build --no-interaction
-    - name: Upload wheels as artifacts
-      uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v4
       with:
-        name: wheels
+        name: dist-pyquil-grpc-web
+        path: dist
+        if-no-files-found: error
+
+  publish-grpc-web:
+    name: Publish (pyquil-grpc-web)
+    needs: build-grpc-web
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: dist-pyquil-grpc-web
         path: dist
     - name: Publish
       uses: pypa/gh-action-pypi-publish@release/v1
@@ -240,13 +275,16 @@ jobs:
 
   docker-publish:
     name: Docker Publish
-    needs: [version, build-publish]
+    # The image installs pyquil from PyPI, so it waits for the upload.
+    needs: [version, build, publish]
     if: ${{ github.event_name == 'push' || inputs.publish-docker }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
-      PYQUIL_TAG_VERSION: ${{ needs.build-publish.outputs.PYQUIL_TAG_VERSION }}
-      PYQUIL_TAG_LATEST: ${{ needs.build-publish.outputs.PYQUIL_TAG_LATEST }}
-      PYQUIL_TAG_RC: ${{ needs.build-publish.outputs.PYQUIL_TAG_RC }}
+      PYQUIL_TAG_VERSION: ${{ needs.build.outputs.PYQUIL_TAG_VERSION }}
+      PYQUIL_TAG_LATEST: ${{ needs.build.outputs.PYQUIL_TAG_LATEST }}
+      PYQUIL_TAG_RC: ${{ needs.build.outputs.PYQUIL_TAG_RC }}
     steps:
       # Determine the tags to publish based on the release tag
       - name: Docker Metadata

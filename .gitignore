@@ -196,3 +196,5 @@ pyrefly.toml
 .scratch/
 
 node_modules/
+
+Claude outputs/

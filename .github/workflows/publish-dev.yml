@@ -1,0 +1,116 @@
+name: Publish dev build
+
+# Publishes a development build made by build-dev.yml to PyPI. See
+# CONTRIBUTING.md, "Development builds".
+#
+# Runs on master whenever a "Build dev" run finishes, so everything this
+# workflow executes is master's code. It runs none of the branch's code: the build
+# run's files are treated as data, checked with master's scripts, and uploaded
+# only if they are a pyquil .devN of a version master has not released. The
+# commit is the one GitHub recorded for the build run, and it is in the publish
+# job's name for whoever approves the upload.
+#
+# The upload credentials come from the `pypi` environment, which admits only
+# master. A branch cannot edit this file (or any other) to obtain them.
+#
+# This file's name and the `pypi` environment are both part of the PyPI trusted
+# publisher configuration. Renaming either stops dev publishing until the
+# publisher is updated:
+#   https://pypi.org/manage/project/pyquil/settings/publishing/
+
+on:
+  workflow_run:
+    workflows: ["Build dev"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  verify:
+    name: Verify the build of ${{ github.event.workflow_run.head_sha }}
+    # Only a successful run of this repository's build-dev.yml, for a pull
+    # request from a branch in this repository. Another workflow that calls
+    # itself "Build dev" (added on a branch, or in a fork's pull request) does
+    # not qualify.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/build-dev.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read  # to download the build run's artifact
+    outputs:
+      version: ${{ steps.dist.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet packaging
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - id: dist
+        name: Check the files are a pyquil development build
+        run: python scripts/ci.py verify-dev-dist dist
+      - name: Check the version against master's
+        env:
+          VERSION: ${{ steps.dist.outputs.version }}
+        run: python scripts/ci.py check-dev-version "$VERSION"
+
+  publish:
+    name: Publish pyquil ${{ needs.verify.outputs.version }} from ${{ github.event.workflow_run.head_sha }}
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write  # required for PyPI Trusted Publishing
+      contents: read
+      actions: read    # to download the build run's artifact
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # No pip installs in this job: verify-dev-dist needs only the standard library.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Check the files are still the ones verified
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: python scripts/ci.py verify-dev-dist dist "$VERSION"
+      - name: Publish
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          # PEP 740 attestations from this step would name this run (master)
+          # as the source. The build run's own attestation names the real
+          # branch and commit; see build-dev.yml.
+          attestations: false
+      - name: Summary
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          BUILD_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          {
+            echo "Published a development build of \`$BRANCH\` at ${SHA:0:7} ($SHA), built by $BUILD_URL:"
+            echo
+            echo '```'
+            echo "pip install pyquil==$VERSION"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
