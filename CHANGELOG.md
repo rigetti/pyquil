@@ -37,6 +37,10 @@ for them, not how it was implemented.
   its decompositions, and the sign convention of the compiled `RZ` with its consequences for
   physical parameters. ([#1901](https://github.com/rigetti/pyquil/pull/1901))
 
+### Fixes
+
+- `bitstrings_to_expectations` maps `1` to `-1` correctly for unsigned bitstring arrays.
+
 ## 4.23.0 (2026-10-30)
 
 ### Changed
