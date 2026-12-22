@@ -1,4 +1,14 @@
-from pyquil.external.rpcq import Edge, GateInfo, Qubit, Supported1QGate, Supported2QGate
+import warnings
+
+from pyquil.external.rpcq import (
+    CompilerISA,
+    Edge,
+    GateInfo,
+    Qubit,
+    Supported1QGate,
+    Supported2QGate,
+    compiler_isa_to_target_quantum_processor,
+)
 
 
 def test_qubit_dead_serialization():
@@ -45,3 +55,12 @@ def test_edge_dead_serialization():
         dead=True,
     )
     assert edge.dict()["dead"] is True
+
+
+def test_compiler_isa_to_target_quantum_processor(aspen8_compiler_isa: CompilerISA):
+    """Test converting a CompilerISA does not emit DeprecationWarning and preserves data."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        target = compiler_isa_to_target_quantum_processor(aspen8_compiler_isa)
+    assert target.isa == aspen8_compiler_isa._dict(by_alias=True)
+    assert target.specs == {}
