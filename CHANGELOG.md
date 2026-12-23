@@ -23,6 +23,8 @@ for them, not how it was implemented.
 
 - The simulators' evolution scans run two operations per `lax.scan` iteration. A scan copies the
   state once per iteration, so this halves that cost. Results are unchanged.
+- Requires `rigetti-quax` 0.7.14, which applies gates and samples noise with fewer passes over the
+  state: the state-vector and trajectory simulators run several times faster on a GPU.
 
 ### Documentation
 
