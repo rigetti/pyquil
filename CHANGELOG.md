@@ -26,6 +26,12 @@ for them, not how it was implemented.
 - Requires `rigetti-quax` 0.7.14, which applies gates and samples noise with fewer passes over the
   state: the state-vector and trajectory simulators run several times faster on a GPU.
 
+### Fixed
+
+- `DensityMatrixSimulator` accepts an `initial_state` in a different precision from JAX's default,
+  such as `complex64` with 64-bit mode on. It is cast to the default; before, `compute` raised a
+  `TypeError` from inside `lax.scan`.
+
 ### Documentation
 
 - The hosted docs at pyquil-docs.rigetti.com update again: every Read the Docs build since 4.17.0

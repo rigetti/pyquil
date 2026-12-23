@@ -71,7 +71,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Generic, TypeAlias, TypeVar, cast, final
+from typing import Any, ClassVar, Generic, TypeAlias, TypeVar, cast, final
 
 import jax
 import jax.numpy as jnp
@@ -95,12 +95,6 @@ from pyquil.simulation._resolver import (
 
 #: The state a differentiable simulator evolves.
 StateT = TypeVar("StateT", qx.StateVector, qx.DensityMatrix)
-
-#: Operations a state-evolution scan runs per iteration.  ``lax.scan`` copies its carry, the
-#: state, once per iteration: a pass over the state, which is what applying an operation should
-#: cost.  Two operations per iteration share that copy.  More gain nothing further and compile
-#: more slowly.
-_SCAN_UNROLL = 2
 
 
 # ══════════════════════════════════════════════════════════
@@ -147,6 +141,12 @@ class ProgramSimulator(ABC):
 
     Instances are immutable after construction.
     """
+
+    #: Operations a state-evolution scan runs per iteration.  ``lax.scan`` copies its carry, the
+    #: state, once per iteration: a pass over the state, which is what applying an operation should
+    #: cost.  Two operations per iteration share that copy.  More gain nothing further and compile
+    #: more slowly.
+    _SCAN_UNROLL: ClassVar[int] = 2
 
     # Style note: explicit ``__init__`` rather than the frozen dataclass + ``cached_property``
     # pattern of pyQuil's noise code, because the derived JAX values (operator stacks, compiled
@@ -451,12 +451,18 @@ class _DifferentiableSimulator(ProgramSimulator, Generic[StateT]):
         *,
         noise_model: NoiseModelLike | None = None,
         max_subsystem_size: int = 2,
+        evolution_dtype: Any | None = None,
     ) -> None:
         """Set up the compressed-stack evolution machinery.
 
-        Arguments are as :meth:`ProgramSimulator.__init__`.
+        Other arguments are as :meth:`ProgramSimulator.__init__`.
+
+        :param evolution_dtype: Complex dtype the state evolves in.  The operator stack and any
+            caller-supplied initial state are cast to it.  ``None`` keeps JAX's default.
+        :raises ValueError: If ``evolution_dtype`` is not a complex dtype.
         """
         super().__init__(program, qubits, noise_model=noise_model, max_subsystem_size=max_subsystem_size)
+        self.evolution_dtype = _complex_dtype(evolution_dtype)
 
         # The merge structure depends only on the subsystems (not on parameter values), so
         # the base subsystems can be read straight off the plan -- no ``resolve``/``compress``
@@ -553,20 +559,14 @@ class _DifferentiableSimulator(ProgramSimulator, Generic[StateT]):
     def _pre_measurement_state(self, params: Array | None, initial_state: StateT | None = None) -> StateT:
         """Evolve the initial state through the operator stack, terminal measurements excluded."""
         state = self._state0 if initial_state is None else self._validated_initial_state(initial_state)
-        state = self._cast_state(state)
+        if state.data.dtype != self.evolution_dtype:
+            state = type(state)(data=state.data.astype(self.evolution_dtype), num_qubits=state.num_qubits)
         # No operations (e.g. empty program): the initial state is the result, and
         # ``lax.switch`` cannot be given zero branches.
         if not self._branches:
             return state
-        return self._apply(state, self._cast_stack(self._build_stack(self._default_params(params))))
-
-    def _cast_state(self, state: StateT) -> StateT:
-        """Cast the state to the precision it evolves in.  A hook: the default leaves it alone."""
-        return state
-
-    def _cast_stack(self, op_stack: Array) -> Array:
-        """Cast the operator stack to the precision the state evolves in.  A hook, as :meth:`_cast_state`."""
-        return op_stack
+        op_stack = self._build_stack(self._default_params(params)).astype(self.evolution_dtype)
+        return self._apply(state, op_stack)
 
     @final
     def _validated_initial_state(self, state: StateT) -> StateT:
@@ -627,7 +627,7 @@ class _DifferentiableSimulator(ProgramSimulator, Generic[StateT]):
             op_mat, sidx = xs
             return jax.lax.switch(sidx, branches, op_mat, state), None
 
-        state, _ = jax.lax.scan(body, state, (op_stack, self._idx_arr), unroll=_SCAN_UNROLL)
+        state, _ = jax.lax.scan(body, state, (op_stack, self._idx_arr), unroll=self._SCAN_UNROLL)
         return state
 
 
@@ -918,9 +918,13 @@ class PureStateVectorSimulator(_DifferentiableSimulator[qx.StateVector]):
         :raises ValueError: If the program contains a non-unitary operation, or
             ``evolution_dtype`` is not a complex dtype.
         """
-        # Before the base constructor, which builds the initial state.
-        self.evolution_dtype = _complex_dtype(evolution_dtype)
-        super().__init__(program, qubits, noise_model=None, max_subsystem_size=max_subsystem_size)
+        super().__init__(
+            program,
+            qubits,
+            noise_model=None,
+            max_subsystem_size=max_subsystem_size,
+            evolution_dtype=evolution_dtype,
+        )
 
     @property
     def _as_superop(self) -> bool:
@@ -953,14 +957,6 @@ class PureStateVectorSimulator(_DifferentiableSimulator[qx.StateVector]):
 
     def _initial_state(self) -> qx.StateVector:
         return _zero_state_vector(self.dims, (), self.evolution_dtype)
-
-    def _cast_state(self, state: qx.StateVector) -> qx.StateVector:
-        if state.data.dtype == self.evolution_dtype:
-            return state
-        return qx.StateVector.from_matrix(state.matrix.astype(self.evolution_dtype), self.dims)
-
-    def _cast_stack(self, op_stack: Array) -> Array:
-        return op_stack.astype(self.evolution_dtype)
 
     def _make_branch(
         self, base: tuple[int, ...], base_dims: tuple[int, ...], total_dim: int
@@ -1974,7 +1970,9 @@ def _run_trajectory(
         np.asarray(layout.branch_index, dtype=np.int32),
         np.arange(layout.n_ops, dtype=np.int32),
     )
-    (psi, labels), sampled = jax.lax.scan(partial(_scan_body, branches, key), (psi, labels), xs, unroll=_SCAN_UNROLL)
+    (psi, labels), sampled = jax.lax.scan(
+        partial(_scan_body, branches, key), (psi, labels), xs, unroll=ProgramSimulator._SCAN_UNROLL
+    )
     divisors = layout.outcome_divisors
     if layout.measure_positions:
         outcomes = jnp.stack([sampled[p] // divisors[p] for p in layout.measure_positions], axis=-1)

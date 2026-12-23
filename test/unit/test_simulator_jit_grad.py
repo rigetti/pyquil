@@ -26,6 +26,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import quax as qx
 
 from pyquil.gates import CNOT, RX, RY, RZ, H, X
 from pyquil.noise._channels import Channel
@@ -243,6 +244,17 @@ class TestDensityMatrixJitAndGrad:
     def _expectation(sim, params):
         rho = sim.compute(params).matrix
         return jnp.real(jnp.trace(rho @ _z_on_first_qubit(sim.dims)))
+
+    def test_a_single_precision_initial_state_is_cast(self, sim):
+        """It used to fail inside the scan, whose carry changed dtype after one operation."""
+        params = jnp.array([0.3, 1.1, 0.7])
+        start = qx.DensityMatrix.from_matrix(jnp.array([[0.25, 0], [0, 0.75]], dtype=jnp.complex64), sim.dims)
+        out = sim.compute(params, initial_state=start)
+        assert out.data.dtype == jnp.result_type(complex)
+        reference = sim.compute(
+            params, initial_state=qx.DensityMatrix.from_matrix(start.matrix.astype(complex), sim.dims)
+        )
+        np.testing.assert_allclose(np.asarray(out.matrix), np.asarray(reference.matrix), atol=1e-12)
 
     def test_jit_matches_eager(self, sim):
         params = jnp.array([0.3, 1.1, 0.7])
