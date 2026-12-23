@@ -70,7 +70,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import partial, reduce
 from typing import Any, ClassVar, Generic, NamedTuple, TypeAlias, TypeVar, cast, final
 
 import jax
@@ -1753,17 +1753,15 @@ class _KrausStackLayout:
 
         A row narrower than ``d_max`` is padded, and a qudit labelled with a sector is carried on
         that sector's levels alone.  A probability bound taken over any other state would be zero.
+        A row for a sector its subsystem does not have is empty.
         """
-        support = np.zeros((self.n_ops, self.sectors_per_row, self.d_max), dtype=bool)
-        for i, subsystem in enumerate(self.subsystems):
-            carried = tuple(self.dims[q] for q in subsystem)
-            # Input sectors in mixed radix, the subsystem's first qudit the most significant digit.
-            for row, sector in enumerate(np.ndindex(*(self.radix[q] for q in subsystem))):
-                sizes = tuple(len(self.sectors[q].levels[s]) for q, s in zip(subsystem, sector, strict=True))
-                occupied = np.zeros(carried, dtype=bool)
-                occupied[tuple(slice(size) for size in sizes)] = True
-                support[i, row, : occupied.size] = occupied.reshape(-1)
-        return support
+        support = np.zeros((len(self.bases), self.sectors_per_row, self.d_max), dtype=bool)
+        for rows, base in zip(support, self.bases, strict=True):
+            # Kronecker products number the sectors, like the basis states, in mixed radix.
+            carried = reduce(np.kron, [self.sectors[q].isometries.any(axis=1) for q in base])
+            rows[: carried.shape[0], : carried.shape[1]] = carried
+        by_operation: np.ndarray = support[np.asarray(self.branch_index, dtype=int)]
+        return by_operation
 
     @property
     def outcome_divisors(self) -> tuple[int, ...]:
@@ -1917,8 +1915,10 @@ class _KrausStackLayout:
             mats.append(_pad_matrix(mat, self.sectors_per_row, self.max_k, self.d_max))
         kraus = jnp.stack(mats, axis=0)
         row_dims = (self.d_max,)
-        bounds = qx.kraus_probability_bounds(qx.KrausMap.from_matrix(kraus, (row_dims, row_dims)), self.support)
-        return _KrausStack(kraus, bounds)
+        support = self.support
+        bounds = qx.kraus_probability_bounds(qx.KrausMap.from_matrix(kraus, (row_dims, row_dims)), support)
+        # A sector the subsystem does not have meets no state, so nothing bounds its operators.
+        return _KrausStack(kraus, jnp.where(support.any(axis=-1, keepdims=True), bounds, 0.0))
 
 
 def _kraus_branch(

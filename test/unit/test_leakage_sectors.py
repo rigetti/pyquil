@@ -203,10 +203,10 @@ def test_probability_bounds_are_taken_over_the_carried_states():
     # Sectors in order: neither leaked, qutrit 1, qutrit 0, both. The RX has two, padded to four rows.
     np.testing.assert_array_equal(support[3], [[1, 1, 1, 1], [1, 0, 1, 0], [1, 1, 0, 0], [1, 0, 0, 0]])
     np.testing.assert_array_equal(support[2], [[1, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]])
-    # A unitary that keeps the sectors apart is certain in each of them.
+    # A unitary that keeps the sectors apart is certain in each of them; the padding rows bound nothing.
     cover = np.asarray(simulator._op_stack(None).bounds.sum(axis=-1))
     np.testing.assert_allclose(cover[3], 1.0, atol=1e-12)
-    np.testing.assert_allclose(cover[2, :2], 1.0, atol=1e-12)
+    np.testing.assert_allclose(cover[2], [1, 1, 0, 0], atol=1e-12)
 
 
 def test_complex64_evolution():
