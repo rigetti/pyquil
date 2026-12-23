@@ -24,6 +24,7 @@ the trajectory simulator's ``resolve``/``compress``/``adapt`` pipeline.  Compres
 """
 
 import dataclasses
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -39,7 +40,9 @@ from pyquil.quilatom import FormalArgument, MemoryReference, Qubit
 from pyquil.quilbase import Declare, DefCircuit, ResetQubit
 from pyquil.quilbase import Gate as QuilGate
 from pyquil.quilbase import Measurement as QuilMeasurement
+from pyquil.simulation import _simulator
 from pyquil.simulation._simulator import (
+    DensityMatrixSimulator,
     PureStateVectorSimulator,
     TrajectorySimulator,
     _default_batch_size,
@@ -1230,6 +1233,17 @@ class TestKrausStackLayout:
 
         assert layout.measure_positions == (2, 0)
 
+    def test_probability_bounds_ignore_the_padding(self):
+        """A one-qubit unitary beside a two-qubit one is padded, and still has a bound of one."""
+        sim = TrajectorySimulator(Program(H(0), CNOT(0, 1), MEASURE(0, None)), qubits=[0, 1], max_subsystem_size=0)
+        stack = sim._op_stack(None)
+
+        assert stack.kraus.shape[-1] == 4
+        # One sector per row: the unitaries' only operator is certain, and no measurement outcome is.
+        np.testing.assert_allclose(np.asarray(stack.bounds[:2, 0, 0]), 1.0, atol=1e-12)
+        assert np.all(np.asarray(stack.bounds[:2, 0, 1:]) == 0)
+        assert np.all(np.asarray(stack.bounds[2]) == 0)
+
     def test_rejects_a_program_index_of_the_wrong_length(self):
         with pytest.raises(ValueError, match="program_index has 2 entries for 1 operation"):
             _KrausStackLayout.from_operations([(qx.gates.H, (0,))], (2,), program_index=(0, 1))
@@ -1355,6 +1369,69 @@ class TestTrajectoryInitialState:
         simulator = TrajectorySimulator(Program(X(0)), qubits=[0], evolution_dtype=jnp.complex64)
         state, _ = simulator.compute(None, jax.random.key(0), qx.zero_state_vector(dims=(2,)))
         assert state.matrix.dtype == jnp.complex64
+
+
+class TestProbabilityBounds:
+    """Operators drawn from the bounds leave the state unnormalised, and the average must still be exact."""
+
+    @pytest.mark.parametrize("dtype", [jnp.complex64, jnp.complex128])
+    def test_a_long_weakly_noisy_circuit_averages_to_the_density_matrix(self, dtype):
+        damping = np.array([[[1, 0], [0, np.sqrt(0.96)]], [[0, np.sqrt(0.04)], [0, 0]]], dtype=complex)
+        gates = [RX(0.7, 0), RX(-0.4, 1)]
+        channels = []
+        for gate in gates:
+            ideal = qx.gates.RX(gate.params[0])
+            noisy = qx.KrausMap.from_matrix(jnp.asarray(damping) @ ideal.matrix, ((2,), (2,)))
+            channels.append(SuperopChannel(inst=gate, process=qx.to_superop(noisy), ideal_unitary=ideal))
+        noise_model = NoiseModel.from_channels(channels)
+        program = Program(*[[*gates, CNOT(0, 1)] for _ in range(20)])
+        n = 20_000
+        # Unmerged, so each step is one weak channel, and nearly all are drawn from the bounds.
+        sim = TrajectorySimulator(program, noise_model=noise_model, max_subsystem_size=0, evolution_dtype=dtype)
+        assert float(sim._op_stack(None).bounds[0].sum()) == pytest.approx(0.96)
+
+        psi, _ = sim.compute(None, jax.random.split(jax.random.key(3), n))
+
+        states = np.asarray(psi.matrix)
+        np.testing.assert_allclose(np.linalg.norm(states, axis=-1), 1.0, atol=1e-5)
+        average = np.einsum("ni,nj->ij", states, states.conj()) / n
+        exact = np.asarray(DensityMatrixSimulator(program, noise_model=noise_model).compute().matrix)
+        # Each entry of a pure state's density matrix is at most one half off the diagonal, one on it.
+        np.testing.assert_allclose(average, exact, atol=5 / np.sqrt(n))
+
+    def test_a_single_trajectory_is_normalised(self):
+        noise_model = NoiseModel.from_channels([Channel.from_gate_fidelity(inst=X(0), fidelity=0.9)])
+        psi, _ = TrajectorySimulator(Program([X(0)] * 9), noise_model=noise_model).compute(None, jax.random.key(1))
+        assert psi.ensemble_size == ()
+        assert float(jnp.linalg.norm(psi.matrix)) == pytest.approx(1.0)
+
+
+class TestUnitaryBranch:
+    """A base with a single Kraus operator is applied without sampling."""
+
+    def test_agrees_with_the_sampling_branch(self, monkeypatch):
+        gates = [RX(0.7, 0), RX(-0.4, 1), RX(1.1, 2)]
+        noise_model = NoiseModel.from_channels([Channel.from_gate_fidelity(inst=gates[0], fidelity=0.8)])
+        program = Program(*[[*gates, CNOT(0, 1), CNOT(1, 2)] for _ in range(4)], MEASURE(0, None), MEASURE(2, None))
+        keys = jax.random.split(jax.random.key(7), 64)
+
+        def run():
+            simulator = TrajectorySimulator(program, noise_model=noise_model, max_subsystem_size=0)
+            return simulator, *simulator.compute(None, keys)
+
+        simulator, psi, outcomes = run()
+        # Both kinds of base are present: qubit 0 is noisy, and the CNOTs are not.
+        assert min(simulator._layout.base_max_k) == 1 < max(simulator._layout.base_max_k)
+
+        def sampled(layout, base, base_max_k):
+            base_dims = tuple(layout.dims[q] for q in base)
+            return partial(_simulator._kraus_branch, base, base_dims, base_max_k, *layout.labels_of(base))
+
+        monkeypatch.setattr(_simulator, "_build_branch", sampled)
+        _, expected_psi, expected_outcomes = run()
+
+        np.testing.assert_array_equal(outcomes, expected_outcomes)
+        np.testing.assert_allclose(psi.matrix, expected_psi.matrix, atol=1e-12)
 
 
 class TestTracingAndPrecision:
