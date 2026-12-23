@@ -192,6 +192,23 @@ def test_agrees_with_the_full_trajectory_simulator():
     assert np.all(np.abs(histograms[0] - histograms[1]) <= 5 * sigma + 1e-12)
 
 
+def test_probability_bounds_are_taken_over_the_carried_states():
+    """A leaked qutrit is carried in ``|0>`` alone, so its empty ``|1>`` must not lower a bound."""
+    # The noise makes both qudits qutrits; the last two operations are noiseless.
+    noisy = [RX(np.pi, q) for q in range(2)]
+    noise_model = NoiseModel.from_channels([Channel.from_lindbladian(gate, _rx_noise()) for gate in noisy])
+    program = Program(*noisy, RX(np.pi / 2, 0), CZ(0, 1))
+    simulator = LeakageSectorTrajectorySimulator(program, noise_model=noise_model, max_subsystem_size=0)
+    support = simulator._layout.support
+    # Sectors in order: neither leaked, qutrit 1, qutrit 0, both. The RX has two, padded to four rows.
+    np.testing.assert_array_equal(support[3], [[1, 1, 1, 1], [1, 0, 1, 0], [1, 1, 0, 0], [1, 0, 0, 0]])
+    np.testing.assert_array_equal(support[2], [[1, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]])
+    # A unitary that keeps the sectors apart is certain in each of them.
+    cover = np.asarray(simulator._op_stack(None).bounds.sum(axis=-1))
+    np.testing.assert_allclose(cover[3], 1.0, atol=1e-12)
+    np.testing.assert_allclose(cover[2, :2], 1.0, atol=1e-12)
+
+
 def test_complex64_evolution():
     program, noise_model = _program()
     exact = np.asarray(DensityMatrixSimulator(program, noise_model=noise_model).outcome_probabilities())

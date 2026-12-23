@@ -25,6 +25,9 @@ for them, not how it was implemented.
   state once per iteration, so this halves that cost. Results are unchanged.
 - Requires `rigetti-quax` 0.7.14, which applies gates and samples noise with fewer passes over the
   state: the state-vector and trajectory simulators run several times faster on a GPU.
+- The trajectory simulators draw most Kraus operators from precomputed probability bounds, without
+  reading the state, which makes weakly noisy programs on large registers faster. The outcome
+  distribution is unchanged, but a given `key` now samples different trajectories.
 
 ### Fixed
 

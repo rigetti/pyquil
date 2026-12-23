@@ -71,7 +71,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, ClassVar, Generic, TypeAlias, TypeVar, cast, final
+from typing import Any, ClassVar, Generic, NamedTuple, TypeAlias, TypeVar, cast, final
 
 import jax
 import jax.numpy as jnp
@@ -1179,7 +1179,7 @@ class _SampledTrajectorySimulator(ProgramSimulator):
         self._sectors = _check_sectors(given, self.dims)
         self._layout = _KrausStackLayout.from_plan(self.plan, self._resolution.ops, self._sectors)
         self._kernel = _build_trajectory_kernel(self._layout)
-        self._batched_kernels: dict[int, Callable[[Array, Array], Array]] = {}
+        self._batched_kernels: dict[int, Callable[[_KrausStack, Array], Array]] = {}
 
     def _default_sectors(self, dims: tuple[int, ...]) -> tuple[qx.Sectors, ...]:
         """Give the sectors used when none are given: every qudit left whole."""
@@ -1269,8 +1269,8 @@ class _SampledTrajectorySimulator(ProgramSimulator):
         return qx.StateVector.from_matrix(matrix, dims)
 
     @final
-    def _op_stack(self, params: Array | None) -> Array:
-        """Build the padded Kraus stack for *params*, at the evolution dtype."""
+    def _op_stack(self, params: Array | None) -> _KrausStack:
+        """Build the padded Kraus stack and its bounds for *params*, and cast them to the evolution dtype."""
         return self._layout.stack(self.operations(params)).astype(self.evolution_dtype)
 
     @final
@@ -1563,11 +1563,29 @@ def _promote_to_register(op: CircuitOp, subsystem: tuple[int, ...], dims: tuple[
 #: An operation sequence the trajectory kernel accepts: a circuit, or bare placements.
 _Operations: TypeAlias = Circuit | Sequence[Placement]
 
-#: A ``run(op_stack, psi, labels, key) -> (psi, labels, outcomes)`` trajectory kernel.
-_TrajectoryRun: TypeAlias = Callable[[Array, qx.StateVector, Array, Array], tuple[qx.StateVector, Array, Array]]
 
-#: A ``branch(op_mat, block_size, psi, labels, key) -> (psi, labels, sampled_index)`` switch branch.
-_KrausBranch: TypeAlias = Callable[[Array, Array, qx.StateVector, Array, Array], tuple[qx.StateVector, Array, Array]]
+class _KrausStack(NamedTuple):
+    """The padded operators of a trajectory, one row per operation, as :meth:`_KrausStackLayout.stack` builds them.
+
+    :param kraus: Kraus matrices, ``(n_ops, sectors_per_row, max_k, d_max, d_max)``.
+    :param bounds: Each operator's :func:`quax.kraus_probability_bounds`, ``(n_ops, sectors_per_row, max_k)``.
+    """
+
+    kraus: Array
+    bounds: Array
+
+    def astype(self, dtype: Any) -> _KrausStack:
+        """Cast the operators to the complex *dtype*, and the bounds to its real counterpart."""
+        return _KrausStack(self.kraus.astype(dtype), self.bounds.astype(np.finfo(dtype).dtype))
+
+
+#: A ``run(op_stack, psi, labels, key) -> (psi, labels, outcomes)`` trajectory kernel.
+_TrajectoryRun: TypeAlias = Callable[[_KrausStack, qx.StateVector, Array, Array], tuple[qx.StateVector, Array, Array]]
+
+#: A ``branch(op, block_size, psi, labels, key) -> (psi, labels, sampled_index)`` switch branch.
+_KrausBranch: TypeAlias = Callable[
+    [_KrausStack, Array, qx.StateVector, Array, Array], tuple[qx.StateVector, Array, Array]
+]
 
 
 def _kraus_count(members: Sequence[ExpandedOp], base_dim: int) -> tuple[int, int, bool]:
@@ -1730,6 +1748,24 @@ class _KrausStackLayout:
         return max((self.n_sectors(base) for base in self.bases), default=1)
 
     @property
+    def support(self) -> np.ndarray:
+        """The carried basis states each stack row's operators can meet, ``(n_ops, sectors_per_row, d_max)``.
+
+        A row narrower than ``d_max`` is padded, and a qudit labelled with a sector is carried on
+        that sector's levels alone.  A probability bound taken over any other state would be zero.
+        """
+        support = np.zeros((self.n_ops, self.sectors_per_row, self.d_max), dtype=bool)
+        for i, subsystem in enumerate(self.subsystems):
+            carried = tuple(self.dims[q] for q in subsystem)
+            # Input sectors in mixed radix, the subsystem's first qudit the most significant digit.
+            for row, sector in enumerate(np.ndindex(*(self.radix[q] for q in subsystem))):
+                sizes = tuple(len(self.sectors[q].levels[s]) for q, s in zip(subsystem, sector, strict=True))
+                occupied = np.zeros(carried, dtype=bool)
+                occupied[tuple(slice(size) for size in sizes)] = True
+                support[i, row, : occupied.size] = occupied.reshape(-1)
+        return support
+
+    @property
     def outcome_divisors(self) -> tuple[int, ...]:
         """Per operation, what a sampled index is divided by to give its measurement outcome."""
         return tuple(
@@ -1854,8 +1890,8 @@ class _KrausStackLayout:
             d_max=d_max,
         )
 
-    def stack(self, operations: _Operations) -> Array:
-        """Build the ``(n_ops, sectors_per_row, max_k, d_max, d_max)`` Kraus stack for one operation sequence.
+    def stack(self, operations: _Operations) -> _KrausStack:
+        """Build the Kraus stack, with its probability bounds, for one operation sequence.
 
         :raises ValueError: If *operations* does not fit this layout, which means it was not
             produced from the same program.
@@ -1879,7 +1915,10 @@ class _KrausStackLayout:
                     f"but the layout allows {budget} of dimension {self.d_max}."
                 )
             mats.append(_pad_matrix(mat, self.sectors_per_row, self.max_k, self.d_max))
-        return jnp.stack(mats, axis=0)
+        kraus = jnp.stack(mats, axis=0)
+        row_dims = (self.d_max,)
+        bounds = qx.kraus_probability_bounds(qx.KrausMap.from_matrix(kraus, (row_dims, row_dims)), self.support)
+        return _KrausStack(kraus, bounds)
 
 
 def _kraus_branch(
@@ -1888,7 +1927,7 @@ def _kraus_branch(
     base_max_k: int,
     label_columns: tuple[int, ...],
     radix: tuple[int, ...],
-    op_mat: Array,
+    op: _KrausStack,
     block_size: Array,
     psi: qx.StateVector,
     labels: Array,
@@ -1898,9 +1937,12 @@ def _kraus_branch(
 
     The scanned stack has to be homogeneous, but a branch need only look at its own base's
     ``base_max_k`` Kraus operators and ``prod(base_dims)`` block -- the rest is zero padding
-    that would only cost work.  It calls ``sample_kraus_map_trajectory`` rather than
-    ``targeted_apply_kraus_map_trajectory`` because the kernel needs the sampled index to
-    decode measurement outcomes.
+    that would only cost work.
+
+    :func:`quax.sample_kraus_map_trajectory_with_bounds` first tries to draw the operator from the
+    row's probability bounds, and reads the state only for the trajectories whose draw falls
+    outside them.  The sampling is exact, but the state comes back **unnormalised**:
+    :func:`_run_trajectory` normalises once, after the last operation.
 
     When *base* has labelled qudits (their columns in *labels*, and their sector counts in
     *radix*), each trajectory samples from the Kraus set of its own input sector, the labels read
@@ -1914,8 +1956,9 @@ def _kraus_branch(
     place_values = np.array([math.prod(radix[j + 1 :]) for j in range(len(radix))], dtype=np.int32)
     columns = list(label_columns)
     sector = labels[..., columns] @ place_values if columns else 0
-    kraus_map = qx.KrausMap.from_matrix(op_mat[sector, :base_max_k, :db, :db], (base_dims, base_dims))
-    psi, index = qx.sample_kraus_map_trajectory(kraus_map, psi, key, base)
+    kraus_map = qx.KrausMap.from_matrix(op.kraus[sector, :base_max_k, :db, :db], (base_dims, base_dims))
+    bounds = op.bounds[sector, :base_max_k]
+    psi, index = qx.sample_kraus_map_trajectory_with_bounds(kraus_map, psi, key, base, bounds)
     index = index.astype(jnp.int32)
     if columns:
         out_sector = (index // block_size) % math.prod(radix)
@@ -1934,22 +1977,22 @@ def _scan_body(
     branches: Sequence[_KrausBranch],
     keys: Array,
     carry: tuple[qx.StateVector, Array],
-    xs: tuple[Array, Array, Array, Array],
+    xs: tuple[_KrausStack, Array, Array, Array],
 ) -> tuple[tuple[qx.StateVector, Array], Array]:
     """One ``lax.scan`` step: dispatch stack row *xs* to the branch for its base subsystem.
 
     *branches* is bound by the builder and *keys* by :func:`_run_trajectory` from its own trace.
     """
-    op_mat, block_size, branch_index, i = xs
+    op, block_size, branch_index, i = xs
     psi, labels = carry
-    psi, labels, sampled = jax.lax.switch(branch_index, branches, op_mat, block_size, psi, labels, _fold_keys(keys, i))
+    psi, labels, sampled = jax.lax.switch(branch_index, branches, op, block_size, psi, labels, _fold_keys(keys, i))
     return (psi, labels), sampled
 
 
 def _run_trajectory(
     layout: _KrausStackLayout,
     branches: Sequence[_KrausBranch],
-    op_stack: Array,
+    op_stack: _KrausStack,
     psi: qx.StateVector,
     labels: Array,
     key: Array,
@@ -1973,6 +2016,7 @@ def _run_trajectory(
     (psi, labels), sampled = jax.lax.scan(
         partial(_scan_body, branches, key), (psi, labels), xs, unroll=ProgramSimulator._SCAN_UNROLL
     )
+    psi = _normalised(psi)
     divisors = layout.outcome_divisors
     if layout.measure_positions:
         outcomes = jnp.stack([sampled[p] // divisors[p] for p in layout.measure_positions], axis=-1)
@@ -1981,7 +2025,21 @@ def _run_trajectory(
     return psi, labels, outcomes
 
 
-def _run_empty(op_stack: Array, psi: qx.StateVector, labels: Array, key: Array) -> tuple[qx.StateVector, Array, Array]:
+def _normalised(psi: qx.StateVector) -> qx.StateVector:
+    """Scale each state to unit norm.
+
+    The bound sampler lets a state's squared norm grow by ``p / b``, the probability of the operator
+    it drew over its bound, until a step reads the state and resets it.  That cannot overflow in
+    practice: a run of draws from the bounds that multiplies the squared norm by ``G`` has, summed
+    over all such runs, probability at most ``1 / G``.
+    """
+    norm = jnp.linalg.norm(psi.matrix, axis=-1, keepdims=True)
+    return qx.StateVector.from_matrix(psi.matrix / norm, tuple(psi.dims))
+
+
+def _run_empty(
+    op_stack: _KrausStack, psi: qx.StateVector, labels: Array, key: Array
+) -> tuple[qx.StateVector, Array, Array]:
     """Pass the state through unchanged: the kernel for a program with no operations."""
     return psi, labels, jnp.empty((*psi.ensemble_size, 0), dtype=jnp.int32)
 
@@ -2042,7 +2100,7 @@ def _batched_trajectory_kernel(
     *,
     dtype: Any,
     devices: Sequence[Any],
-) -> Callable[[Array, Array], Array]:
+) -> Callable[[_KrausStack, Array], Array]:
     """Wrap a trajectory kernel in a data-parallel :func:`jax.pmap` over *devices*.
 
     Each device runs an independent replica of the kernel on ``per_device`` trajectories.
@@ -2061,17 +2119,17 @@ def _batched_trajectory_kernel(
         device) and a ``(n_devices, per_device)`` key array, returning outcomes only.
     """
 
-    def run_replica(op_stack: Array, device_keys: Array) -> Array:
+    def run_replica(op_stack: _KrausStack, device_keys: Array) -> Array:
         psi = _zero_state_vector(layout.dims, (per_device,), dtype)
         labels = jnp.zeros((per_device, layout.label_width), dtype=jnp.int32)
         return kernel(op_stack, psi, labels, device_keys)[-1]
 
-    return cast(Callable[[Array, Array], Array], jax.pmap(run_replica, in_axes=(None, 0), devices=list(devices)))
+    return cast(Callable[[_KrausStack, Array], Array], jax.pmap(run_replica, in_axes=(None, 0), devices=list(devices)))
 
 
 def _run_batched_kernel(
-    pkernel: Callable[[Array, Array], Array],
-    op_stack: Array,
+    pkernel: Callable[[_KrausStack, Array], Array],
+    op_stack: _KrausStack,
     num_trajectories: int,
     per_device: int,
     key: Array,
@@ -2107,8 +2165,8 @@ _BATCH_WORKING_SET_FACTOR = 4
 def _default_batch_size(layout: _KrausStackLayout, dtype: Any, num_trajectories: int, n_devices: int) -> int:
     """Pick a per-device batch width for :meth:`TrajectorySimulator.sample`.
 
-    A step samples its Kraus operator from the reduced density matrix of the subsystem and
-    applies only that one, so a trajectory's working set is its state vector plus, at most, its
+    A step samples its Kraus operator from the probability bounds or, failing that, the reduced
+    density matrix of the subsystem, and applies only that one, so a trajectory's working set is its state vector plus, at most, its
     own copy of a ``max_k``-operator Kraus set (with leakage sectors, one gathered per trajectory),
     times a slack factor for the scan carry and the intermediates.  The width is what fits that
     into :data:`_BATCH_MEMORY_BUDGET`, never below one trajectory, and never above the

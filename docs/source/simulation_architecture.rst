@@ -705,7 +705,7 @@ result; the individual trajectories *are* the sampled measurement records.
 
 The number of trajectories is set by the shape of the PRNG key: a scalar key
 runs one trajectory, while a batch of keys (from ``jax.random.split``) runs that
-many in parallel via ``vmap``. A measurement is handled by flattening its
+many in parallel as one batch. A measurement is handled by flattening its
 ``QuantumInstrument`` into a single Kraus axis, so sampling a Kraus index also
 selects the outcome. Measurements are passed to the merge plan as ``atomic`` (see
 `Compressor`_), and outcome columns are labelled by each measurement's *program*
@@ -729,6 +729,18 @@ its rank — and with it the stack width — would differ from one parameter val
 the next.) The stack is homogeneous because ``lax.scan`` requires it, but each
 ``lax.switch`` branch slices its own base's budget, so a one-qubit gate is not
 applied as though it were the widest merged channel in the circuit.
+
+Most steps never read the state to choose their operator. The probability of a Kraus
+operator :math:`K_i` in any state is at least the smallest eigenvalue of
+:math:`K_i^\dagger K_i`, and these lower bounds are computed with the stack. A step
+draws a uniform number: if it falls within the sum of the bounds, they alone pick the
+operator, and otherwise the probabilities are computed from the state's reduced density
+matrix (:func:`quax.sample_kraus_map_trajectory_with_bounds`). The sampling is exact
+either way. A weakly noisy gate has one operator with a bound near one, so it almost
+never reads the state; a projective measurement has no useful bound and always does.
+States are not normalised between steps, only once at the end. The saving comes from
+skipping a branch, and ``jax.vmap`` runs both sides of one, so batch trajectories with a
+vector of keys rather than by mapping over single ones.
 
 ``compute`` is ``jax.jit``- and ``jax.vmap``-traceable: nothing in
 ``resolve → compress → adapt → stack`` has a data-dependent shape, so a whole
@@ -948,8 +960,8 @@ The simulators never change JAX's global precision settings; two of them matter 
   64-bit. ``evolution_dtype`` then sets what the sampling kernel evolves in: passing
   ``jnp.complex64`` runs the scan in single precision (roughly 1.8x faster, and quicker to
   compile) on top of an exactly-computed Kraus set. Note that it is not merely "the same
-  answer, less precisely": the categorical draw over float32 logits differs from the float64
-  one, so individual trajectories differ and only the statistics agree.
+  answer, less precisely": the uniform draw that picks each operator differs between float32
+  and float64, so individual trajectories differ and only the statistics agree.
   ``PureStateVectorSimulator`` takes ``evolution_dtype`` too. There it is the same answer, less
   precisely, in half the memory: a 30-qubit state is 16 GiB at ``complex128`` and 8 GiB at
   ``complex64``.
