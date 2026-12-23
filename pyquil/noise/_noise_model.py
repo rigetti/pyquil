@@ -44,6 +44,7 @@ from typing import (
 )
 
 from deprecated import deprecated
+from quil import instructions as quil_rs
 
 from pyquil.external.rpcq import CompilerISA
 from pyquil.noise._channels import (
@@ -76,6 +77,26 @@ ChannelType: TypeAlias = (
 
 NoiseInstruction: TypeAlias = Gate | Measurement | ResetQubit
 """Any instruction a noise channel may be attached to."""
+
+
+def _lookup_key(inst: NoiseInstruction) -> NoiseInstruction:
+    """Return the form of ``inst`` under which :class:`NoiseModel` stores and looks up channels.
+
+    Instruction equality compares parameter expressions structurally, and the parser keeps constant expressions such
+    as ``-pi/2`` (or ``-1.57``) unevaluated. Gates with constant parameters are therefore rebuilt from the values.
+    """
+    if not isinstance(inst, Gate):
+        return inst
+    params = quil_rs.Gate.parameters.__get__(inst)
+    if all(param.is_number() for param in params):
+        return inst
+    for param in params:
+        param.simplify()  # in place, on a copy of the gate's expression
+    if not all(param.is_number() for param in params):
+        return inst
+    values = [param.to_number() for param in params]
+    modifiers = [inst._to_rs_gate_modifier(modifier) for modifier in inst.modifiers]
+    return Gate(inst.name, values, inst.qubits, modifiers)
 
 
 @runtime_checkable
@@ -123,6 +144,9 @@ class NoiseModel:
     The constructor accepts a mapping from instruction to channel. Use
     :meth:`from_channels` when constructing from a list, tuple, set, generator,
     or other channel iterable.
+
+    Gates are matched by the values of their constant parameters, so ``RX(-pi/2) 0`` parsed from
+    Quil text finds the channel for ``RX(-np.pi / 2, 0)``.
     """
 
     channels: Mapping[NoiseInstruction, ChannelType] = field(default_factory=dict)
@@ -139,19 +163,25 @@ class NoiseModel:
         if not isinstance(channels, Mapping):
             raise TypeError("NoiseModel channels must be a mapping. Use NoiseModel.from_channels(...) for iterables.")
 
+        channel_map: dict[NoiseInstruction, ChannelType] = {}
         for inst, channel in channels.items():
-            if channel.inst != inst:
+            key = _lookup_key(inst)
+            if _lookup_key(channel.inst) != key:
                 raise ValueError(
                     f"NoiseModel channel key {inst!r} does not match channel instruction {channel.inst!r}."
                 )
-        object.__setattr__(self, "channels", MappingProxyType(dict(channels)))
+            if key in channel_map:
+                raise ValueError(f"Duplicate noise channel for instruction {inst!r}.")
+            channel_map[key] = channel
+        object.__setattr__(self, "channels", MappingProxyType(channel_map))
 
     def __getstate__(self) -> dict[str, dict[NoiseInstruction, ChannelType]]:
         # ``channels`` is a MappingProxyType (unpicklable); serialize it as a plain dict.
         return {"channels": dict(self.channels)}
 
     def __setstate__(self, state: Mapping[str, Mapping[NoiseInstruction, ChannelType]]) -> None:
-        object.__setattr__(self, "channels", MappingProxyType(dict(state["channels"])))
+        channels = {_lookup_key(inst): channel for inst, channel in state["channels"].items()}
+        object.__setattr__(self, "channels", MappingProxyType(channels))
 
     @overload
     def get_channel(self, inst: Gate) -> SuperopChannel | Channel | CycleChannel | None: ...
@@ -168,7 +198,7 @@ class NoiseModel:
         :param inst: The instruction (gate, measurement, or reset) for which to retrieve the noise channel.
         :return: The noise channel associated with the instruction, or None if no channel is found.
         """
-        return self.channels.get(inst)
+        return self.channels.get(_lookup_key(inst))
 
     # ──────────────────────────────────────────────
     # Constructors
@@ -184,9 +214,10 @@ class NoiseModel:
         """
         channel_map: dict[NoiseInstruction, ChannelType] = {}
         for channel in channels:
-            if channel.inst in channel_map:
+            key = _lookup_key(channel.inst)
+            if key in channel_map:
                 raise ValueError(f"Duplicate noise channel for instruction {channel.inst!r}.")
-            channel_map[channel.inst] = channel
+            channel_map[key] = channel
         return cls(channels=channel_map)
 
     @classmethod
@@ -389,9 +420,10 @@ class NoiseModel:
         """
         combined = dict(self.channels)
         for channel in channels:
-            if channel.inst in combined:
+            key = _lookup_key(channel.inst)
+            if key in combined:
                 raise ValueError(f"Duplicate noise channel for instruction {channel.inst!r}.")
-            combined[channel.inst] = channel
+            combined[key] = channel
         return NoiseModel(channels=combined)
 
 
