@@ -13,6 +13,11 @@ for them, not how it was implemented.
 
 ## Unreleased
 
+### Fixes
+
+- `NoiseModel` finds the channel for a gate whose angle is written as a constant expression in Quil
+  text, such as `RX(-pi/2) 0`; these gates were simulated without noise.
+
 ### Documentation
 
 - The hosted docs at pyquil-docs.rigetti.com update again: every Read the Docs build since 4.17.0

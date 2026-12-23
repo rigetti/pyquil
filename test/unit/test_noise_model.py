@@ -508,6 +508,45 @@ class TestNoiseModel:
         with pytest.raises(TypeError):
             hash(nm)
 
+    @pytest.mark.parametrize(
+        "angle, text",
+        [
+            (np.pi / 2, "RX(pi/2) 0"),
+            (-np.pi / 2, "RX(-pi/2) 0"),
+            (-1.57, "RX(-1.57) 0"),
+            (-1.0, "RX(cos(pi)) 0"),
+        ],
+    )
+    def test_parsed_constant_angle_matches_channel(self, angle, text):
+        """A gate angle written as a constant expression in Quil text finds the numeric channel, and vice versa."""
+        built = RX(angle, 0)
+        parsed = Program(text).instructions[0]
+        for key, query in ((built, parsed), (parsed, built)):
+            ch = Channel.from_depolarizing_constant(key, 0.99)
+            for nm in (NoiseModel.from_channels([ch]), NoiseModel(channels={key: ch})):
+                assert nm.get_channel(query) is ch
+                assert pickle.loads(pickle.dumps(nm)).get_channel(query) is not None
+
+    def test_parsed_constant_angle_is_simulated_with_noise(self):
+        """The simulator applies the channel to a gate parsed from text."""
+        nm = NoiseModel.from_channels([Channel.from_depolarizing_constant(RX(-np.pi / 2, 0), 0.5)])
+        parsed = _dm(Program("RX(-pi/2) 0"), noise_model=nm)
+        built = _dm(Program(RX(-np.pi / 2, 0)), noise_model=nm)
+        assert jnp.allclose(parsed.data, built.data)
+
+    def test_equivalent_angles_are_duplicates(self):
+        """Two spellings of one gate cannot each have their own channel."""
+        ch1 = Channel.from_depolarizing_constant(RX(-np.pi / 2, 0), 0.99)
+        ch2 = Channel.from_depolarizing_constant(Program("RX(-pi/2) 0").instructions[0], 0.98)
+        with pytest.raises(ValueError, match="Duplicate noise channel"):
+            NoiseModel.from_channels([ch1, ch2])
+        with pytest.raises(ValueError, match="Duplicate noise channel"):
+            NoiseModel.from_channels([ch1]).with_channels([ch2])
+        with pytest.raises(ValueError, match="Duplicate noise channel"):
+            NoiseModel(channels={ch1.inst: ch1, ch2.inst: ch2})
+        with pytest.raises(ValueError, match="Cannot add NoiseModels"):
+            _ = NoiseModel.from_channels([ch1]) + NoiseModel.from_channels([ch2])
+
 
 # ──────────────────────────────────────────────────────────
 # get_instruction_unitary tests
