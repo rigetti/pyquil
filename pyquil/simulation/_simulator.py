@@ -1950,7 +1950,7 @@ def _kraus_branch(
     sector is written back.  Otherwise the row has a single Kraus set and the labels are untouched.
 
     The first five arguments are layout facts, bound with :func:`functools.partial` by
-    :func:`_build_trajectory_kernel`; the rest are traced.
+    :func:`_build_branch`; the rest are traced.
     """
     db = math.prod(base_dims)
     place_values = np.array([math.prod(radix[j + 1 :]) for j in range(len(radix))], dtype=np.int32)
@@ -1964,6 +1964,33 @@ def _kraus_branch(
         out_sector = (index // block_size) % math.prod(radix)
         labels = labels.at[..., columns].set((out_sector[..., None] // place_values) % np.asarray(radix, np.int32))
     return psi, labels, index
+
+
+def _unitary_branch(
+    base: tuple[int, ...],
+    base_dims: tuple[int, ...],
+    op: _KrausStack,
+    block_size: Array,
+    psi: qx.StateVector,
+    labels: Array,
+    key: Array,
+) -> tuple[qx.StateVector, Array, Array]:
+    """Apply one padded stack row to *psi* as a unitary on *base*: :func:`_kraus_branch` with nothing to sample.
+
+    A trace-preserving map with a single Kraus operator is unitary, so a base whose operations all
+    have one needs neither a random draw nor the state's probabilities, and the index is always zero.
+    """
+    db = math.prod(base_dims)
+    unitary = qx.Unitary.from_matrix(op.kraus[0, 0, :db, :db], (base_dims, base_dims))
+    return qx.targeted_apply_unitary(unitary, psi, base), labels, jnp.zeros(psi.ensemble_size, dtype=jnp.int32)
+
+
+def _build_branch(layout: _KrausStackLayout, base: tuple[int, ...], base_max_k: int) -> _KrausBranch:
+    """Bind the switch branch for *base*: a unitary when it has one Kraus operator, otherwise a sampled Kraus map."""
+    base_dims = tuple(layout.dims[q] for q in base)
+    if base_max_k == 1:
+        return partial(_unitary_branch, base, base_dims)
+    return partial(_kraus_branch, base, base_dims, base_max_k, *layout.labels_of(base))
 
 
 def _fold_keys(keys: Array, i: Array) -> Array:
@@ -2065,7 +2092,7 @@ def _build_trajectory_kernel(layout: _KrausStackLayout) -> _TrajectoryRun:
     lazily via ``jax.random.fold_in`` so the key array is never materialised in full.
 
     **What the kernel closes over.**  Only *layout* and the switch branches derived from it,
-    bound explicitly with :func:`functools.partial` (:func:`_kraus_branch`,
+    bound explicitly with :func:`functools.partial` (:func:`_build_branch`,
     :func:`_run_trajectory`) so the captured set is readable from the signatures.  A capture is
     read once at trace time and frozen into the executable, which sets two rules: anything that
     varies per call -- the stack, the state, the key -- is an argument, never a capture; and
@@ -2084,10 +2111,7 @@ def _build_trajectory_kernel(layout: _KrausStackLayout) -> _TrajectoryRun:
     """
     if layout.n_ops == 0:
         return _run_empty
-    branches = tuple(
-        partial(_kraus_branch, base, tuple(layout.dims[q] for q in base), k, *layout.labels_of(base))
-        for base, k in zip(layout.bases, layout.base_max_k, strict=True)
-    )
+    branches = tuple(_build_branch(layout, base, k) for base, k in zip(layout.bases, layout.base_max_k, strict=True))
     run = jax.custom_jvp(partial(_run_trajectory, layout, branches))
     run.defjvp(_reject_differentiation)
     return cast(_TrajectoryRun, jax.jit(run))

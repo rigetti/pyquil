@@ -24,6 +24,7 @@ the trajectory simulator's ``resolve``/``compress``/``adapt`` pipeline.  Compres
 """
 
 import dataclasses
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -39,6 +40,7 @@ from pyquil.quilatom import FormalArgument, MemoryReference, Qubit
 from pyquil.quilbase import Declare, DefCircuit, ResetQubit
 from pyquil.quilbase import Gate as QuilGate
 from pyquil.quilbase import Measurement as QuilMeasurement
+from pyquil.simulation import _simulator
 from pyquil.simulation._simulator import (
     DensityMatrixSimulator,
     PureStateVectorSimulator,
@@ -1402,6 +1404,34 @@ class TestProbabilityBounds:
         psi, _ = TrajectorySimulator(Program([X(0)] * 9), noise_model=noise_model).compute(None, jax.random.key(1))
         assert psi.ensemble_size == ()
         assert float(jnp.linalg.norm(psi.matrix)) == pytest.approx(1.0)
+
+
+class TestUnitaryBranch:
+    """A base with a single Kraus operator is applied without sampling."""
+
+    def test_agrees_with_the_sampling_branch(self, monkeypatch):
+        gates = [RX(0.7, 0), RX(-0.4, 1), RX(1.1, 2)]
+        noise_model = NoiseModel.from_channels([Channel.from_gate_fidelity(inst=gates[0], fidelity=0.8)])
+        program = Program(*[[*gates, CNOT(0, 1), CNOT(1, 2)] for _ in range(4)], MEASURE(0, None), MEASURE(2, None))
+        keys = jax.random.split(jax.random.key(7), 64)
+
+        def run():
+            simulator = TrajectorySimulator(program, noise_model=noise_model, max_subsystem_size=0)
+            return simulator, *simulator.compute(None, keys)
+
+        simulator, psi, outcomes = run()
+        # Both kinds of base are present: qubit 0 is noisy, and the CNOTs are not.
+        assert min(simulator._layout.base_max_k) == 1 < max(simulator._layout.base_max_k)
+
+        def sampled(layout, base, base_max_k):
+            base_dims = tuple(layout.dims[q] for q in base)
+            return partial(_simulator._kraus_branch, base, base_dims, base_max_k, *layout.labels_of(base))
+
+        monkeypatch.setattr(_simulator, "_build_branch", sampled)
+        _, expected_psi, expected_outcomes = run()
+
+        np.testing.assert_array_equal(outcomes, expected_outcomes)
+        np.testing.assert_allclose(psi.matrix, expected_psi.matrix, atol=1e-12)
 
 
 class TestTracingAndPrecision:
