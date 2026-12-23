@@ -1359,7 +1359,7 @@ class TrajectorySimulator(_SampledTrajectorySimulator):
 
     ``compute`` requires a JAX PRNG key.  The number of trajectories is determined by the key
     shape: a scalar key runs one trajectory; a batch of keys ``jax.random.split(key, n)`` runs
-    *n* trajectories as a single ``vmap`` on one device::
+    *n* trajectories as one batch on one device::
 
         sim = TrajectorySimulator(program, noise_model=noise_model)
         params = sim.linearize(memory_map)
@@ -1940,8 +1940,8 @@ def _kraus_branch(
     that would only cost work.
 
     :func:`quax.sample_kraus_map_trajectory_with_bounds` first tries to draw the operator from the
-    row's probability bounds, and reads the state only for the trajectories whose draw falls
-    outside them.  The sampling is exact, but the state comes back **unnormalised**:
+    row's probability bounds, and computes the subsystem's reduced density matrix only for the
+    trajectories whose draw falls outside them.  The sampling is exact, but the state comes back **unnormalised**:
     :func:`_run_trajectory` normalises once, after the last operation.
 
     When *base* has labelled qudits (their columns in *labels*, and their sector counts in
@@ -2056,8 +2056,8 @@ def _normalised(psi: qx.StateVector) -> qx.StateVector:
     """Scale each state to unit norm.
 
     The bound sampler lets a state's squared norm grow by ``p / b``, the probability of the operator
-    it drew over its bound, until a step reads the state and resets it.  That cannot overflow in
-    practice: a run of draws from the bounds that multiplies the squared norm by ``G`` has, summed
+    it drew over its bound, until a step computes the probabilities and resets it.  That cannot
+    overflow in practice: a run of draws from the bounds that multiplies the squared norm by ``G`` has, summed
     over all such runs, probability at most ``1 / G``.
     """
     norm = jnp.linalg.norm(psi.matrix, axis=-1, keepdims=True)
@@ -2190,9 +2190,10 @@ def _default_batch_size(layout: _KrausStackLayout, dtype: Any, num_trajectories:
     """Pick a per-device batch width for :meth:`TrajectorySimulator.sample`.
 
     A step samples its Kraus operator from the probability bounds or, failing that, the reduced
-    density matrix of the subsystem, and applies only that one, so a trajectory's working set is its state vector plus, at most, its
-    own copy of a ``max_k``-operator Kraus set (with leakage sectors, one gathered per trajectory),
-    times a slack factor for the scan carry and the intermediates.  The width is what fits that
+    density matrix of the subsystem, and applies only that one, so a trajectory's working set is its
+    state vector plus, at most, its own copy of a ``max_k``-operator Kraus set (with leakage
+    sectors, one gathered per trajectory), times a slack factor for the scan carry and the
+    intermediates.  The width is what fits that
     into :data:`_BATCH_MEMORY_BUDGET`, never below one trajectory, and never above the
     ``ceil(num_trajectories / n_devices)`` the run needs -- so a small run does not pad itself
     out to a wide batch.  It is a heuristic: XLA's real footprint is not knowable from here, and

@@ -730,17 +730,21 @@ the next.) The stack is homogeneous because ``lax.scan`` requires it, but each
 ``lax.switch`` branch slices its own base's budget, so a one-qubit gate is not
 applied as though it were the widest merged channel in the circuit.
 
-Most steps never read the state to choose their operator. The probability of a Kraus
+In a weakly noisy program, most steps choose their operator without computing the state's
+reduced density matrix. The probability of a Kraus
 operator :math:`K_i` in any state is at least the smallest eigenvalue of
-:math:`K_i^\dagger K_i`, and these lower bounds are computed with the stack. A step
+:math:`K_i^\dagger K_i`, and these lower bounds are computed with the stack. A bound below one half
+is set to zero, so that the norm of the state cannot grow quickly. A step
 draws a uniform number: if it falls within the sum of the bounds, they alone pick the
-operator, and otherwise the probabilities are computed from the state's reduced density
+operator, and otherwise the probabilities are computed from the reduced density
 matrix (:func:`quax.sample_kraus_map_trajectory_with_bounds`). The sampling is exact
 either way. A weakly noisy gate has one operator with a bound near one, so it almost
-never reads the state; a projective measurement has no useful bound and always does.
+never needs that matrix; a projective measurement has no useful bound and always does. A
+subsystem that only unitaries act on has nothing to sample, and they are applied directly.
 States are not normalised between steps, only once at the end. The saving comes from
 skipping a branch, and ``jax.vmap`` runs both sides of one, so batch trajectories with a
-vector of keys rather than by mapping over single ones.
+vector of keys rather than by mapping over single ones. The same holds for a sweep over
+parameters: ``jax.lax.map`` keeps the saving, and ``jax.vmap`` loses it.
 
 ``compute`` is ``jax.jit``- and ``jax.vmap``-traceable: nothing in
 ``resolve → compress → adapt → stack`` has a data-dependent shape, so a whole
@@ -962,6 +966,9 @@ The simulators never change JAX's global precision settings; two of them matter 
   compile) on top of an exactly-computed Kraus set. Note that it is not merely "the same
   answer, less precisely": the uniform draw that picks each operator differs between float32
   and float64, so individual trajectories differ and only the statistics agree.
+  The float32 draw has a resolution of about ``1e-7``, so an operator whose probability is not
+  well above that is sampled at a rounded rate: by about 5% at ``1e-6``. Evolve at
+  ``complex128`` to resolve errors that rare.
   ``PureStateVectorSimulator`` takes ``evolution_dtype`` too. There it is the same answer, less
   precisely, in half the memory: a 30-qubit state is 16 GiB at ``complex128`` and 8 GiB at
   ``complex64``.
