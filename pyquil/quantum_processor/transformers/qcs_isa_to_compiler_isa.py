@@ -69,7 +69,7 @@ def qcs_isa_to_compiler_isa(isa: InstructionSetArchitecture) -> CompilerISA:
 
             elif operation.node_count == 2:
                 if len(site.node_ids) != 2:
-                    QCSISAParseError(
+                    raise QCSISAParseError(
                         f"operation {operation.name} has node count 2, but site has {len(site.node_ids)} node_ids"
                     )
 
