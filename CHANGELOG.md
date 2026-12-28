@@ -13,6 +13,11 @@ for them, not how it was implemented.
 
 ## Unreleased
 
+### Fixes
+
+- Converting a QCS instruction set raises `QCSISAParseError` when a two-qubit operation
+  specifies a site with the wrong number of qubits.
+
 ### Documentation
 
 - The hosted docs at pyquil-docs.rigetti.com update again: every Read the Docs build since 4.17.0
