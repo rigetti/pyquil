@@ -1,3 +1,4 @@
+import pickle
 from collections.abc import Sequence
 from typing import Union
 
@@ -5,6 +6,7 @@ import numpy as np
 import pytest
 from syrupy.assertion import SnapshotAssertion
 
+from pyquil import Program
 from pyquil.quilatom import Add, FormalArgument, Frame, Label, LabelPlaceholder, Parameter, Qubit, QubitPlaceholder
 
 
@@ -78,3 +80,24 @@ def test_arithmetic_with_numpy():
     x = Parameter("x")
     expression = np.float64(1.0) + x
     assert expression == Add(np.float64(1.0), x)
+
+
+@pytest.mark.parametrize("qubits", [[Qubit(0)], [FormalArgument("q"), Qubit(1)]])
+def test_frame_pickle_round_trip(qubits):
+    frame = Frame(qubits, "rf")
+
+    restored = pickle.loads(pickle.dumps(frame))
+
+    assert isinstance(restored, Frame)
+    assert restored == frame
+    assert restored.out() == frame.out()
+
+
+def test_program_pickles_after_frames_are_read():
+    program = Program('DEFFRAME 0 "rf":\n    SAMPLE-RATE: 1e9\n')
+    frames = program.frames  # cached on the instance, keyed by Frame
+
+    restored = pickle.loads(pickle.dumps(program))
+
+    assert restored == program
+    assert restored.frames == frames
