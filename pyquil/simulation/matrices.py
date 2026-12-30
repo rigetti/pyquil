@@ -105,7 +105,7 @@ Currently includes:
 
 Specialized gates / internal utility gates:
     BARENCO(:math:`\alpha, \phi, \theta`) - Barenco gate
-    :math:`\begin{pmatrix} 1&0&0&0 \\ 0&1&0&0 \\ 0&0&e^{i\phi} \cos\theta & -i e^{i(\alpha-\phi)} \sin\theta \\ 0&0&-i e^{i(\alpha+\phi)} \sin\theta & e^{i\alpha} \cos\theta \end{pmatrix}`
+    :math:`\begin{pmatrix} 1&0&0&0 \\ 0&1&0&0 \\ 0&0&e^{i\alpha} \cos\theta & -i e^{i(\alpha-\phi)} \sin\theta \\ 0&0&-i e^{i(\alpha+\phi)} \sin\theta & e^{i\alpha} \cos\theta \end{pmatrix}`
 
     P0 - project-onto-zero
     :math:`\begin{pmatrix} 1 & 0 \\ 0 & 0 \end{pmatrix}`
@@ -314,7 +314,7 @@ P1 = np.array([[0, 0], [0, 1]])
 def BARENCO(alpha: float, phi: float, theta: float) -> np.ndarray:
     lower_unitary = np.array(
         [
-            [np.exp(1j * phi) * np.cos(theta), -1j * np.exp(1j * (alpha - phi)) * np.sin(theta)],
+            [np.exp(1j * alpha) * np.cos(theta), -1j * np.exp(1j * (alpha - phi)) * np.sin(theta)],
             [-1j * np.exp(1j * (alpha + phi)) * np.sin(theta), np.exp(1j * alpha) * np.cos(theta)],
         ]
     )
