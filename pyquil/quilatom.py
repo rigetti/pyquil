@@ -1044,6 +1044,10 @@ class Frame(quil_rs.FrameIdentifier):
     def _from_rs_frame_identifier(cls, frame: quil_rs.FrameIdentifier) -> "Frame":
         return super().__new__(cls, frame.name, frame.qubits)
 
+    def __reduce__(self) -> tuple[type["Frame"], tuple[tuple[QubitDesignator, ...], str]]:
+        """Support pickling, which the underlying ``quil`` class does not provide."""
+        return type(self), (self.qubits, self.name)
+
     @property  # type: ignore[override]
     def qubits(self) -> tuple[QubitDesignator, ...]:
         """Get the qubits in the frame."""

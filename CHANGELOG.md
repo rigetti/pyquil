@@ -13,6 +13,10 @@ for them, not how it was implemented.
 
 ## Unreleased
 
+### Fixes
+
+- `Frame` can be pickled, and so can a `Program` whose `frames` property has been read.
+
 ### Documentation
 
 - The hosted docs at pyquil-docs.rigetti.com update again: every Read the Docs build since 4.17.0
