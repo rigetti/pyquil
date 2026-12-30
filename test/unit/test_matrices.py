@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from pyquil.simulation.matrices import (
     QUANTUM_GATES,
@@ -48,6 +49,19 @@ def test_parametric():
                 ]
             ),
         ).all()
+
+
+@pytest.mark.parametrize(
+    "alpha, phi, theta",
+    [(-0.033780566167632184, 0.0320570678937734, 1.0471975511965976), (0.3, -1.2, 0.7), (2.0, 0.0, 0.4)],
+)
+def test_barenco_is_unitary(alpha, phi, theta):
+    barenco = QUANTUM_GATES["BARENCO"](alpha, phi, theta)
+    np.testing.assert_allclose(barenco @ barenco.conj().T, np.eye(4), atol=1e-12)
+
+
+def test_barenco_is_cnot():
+    np.testing.assert_allclose(QUANTUM_GATES["BARENCO"](np.pi / 2, 0.0, np.pi / 2), QUANTUM_GATES["CNOT"], atol=1e-12)
 
 
 def test_multiq():

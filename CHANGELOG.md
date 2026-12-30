@@ -13,6 +13,10 @@ for them, not how it was implemented.
 
 ## Unreleased
 
+### Fixed
+
+- `BARENCO` in `pyquil.simulation.matrices` returns a unitary matrix when `alpha` and `phi` differ.
+
 ### Documentation
 
 - The hosted docs at pyquil-docs.rigetti.com update again: every Read the Docs build since 4.17.0
